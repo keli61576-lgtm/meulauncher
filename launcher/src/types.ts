@@ -68,6 +68,11 @@ export interface LaunchOptions {
   dstorageCacheGb: number | null
   useMfgUnlocker: boolean
   mfgUnlocker: string
+  submitAhead: boolean
+  thinPcores: boolean
+  fastEarlySend: boolean
+  compactTexBlocks: boolean
+  quietHitchLog: boolean
 }
 
 export interface Theme {

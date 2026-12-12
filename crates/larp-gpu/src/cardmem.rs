@@ -530,13 +530,23 @@ fn placement_room_since(f: Figures, placed: u64, upscaler: bool) -> u64 {
 /// a frame held, and the runtimes' own share is not reported.
 const UPSCALER_ROOM: u64 = 512 << 20;
 
+/// Threshold below which a 4 GB card caps early `Class::Placeable` GPU
+/// copies at 50% of its DXGI budget so active textures and geometry keep
+/// fast VRAM.
+const FOUR_GB_UNDER: u64 = 45 * (1 << 30) / 10;
+
 /// The use the copies placed on the card may bring the card's to: four
-/// fifths of the budget, less [`UPSCALER_ROOM`] on a card under
-/// [`SHARE_UNDER`] with Ray Reconstruction or frame generation on. A copy
-/// past it is placed in the PC's memory, which costs reads over the bus;
-/// past the budget the system pages and the device is removed.
+/// fifths of the budget (or half on 4 GB cards under [`FOUR_GB_UNDER`]), less
+/// [`UPSCALER_ROOM`] on a card under [`SHARE_UNDER`] with Ray Reconstruction
+/// or frame generation on. A copy past it is placed in the PC's memory,
+/// which costs reads over the bus; past the budget the system pages and the
+/// device is removed.
 fn placement_cap(budget: u64, upscaler: bool) -> u64 {
-    let cap = budget / 10 * 8;
+    let cap = if budget < FOUR_GB_UNDER {
+        budget / 2
+    } else {
+        budget / 10 * 8
+    };
     if upscaler && budget < SHARE_UNDER { cap.saturating_sub(UPSCALER_ROOM) } else { cap }
 }
 
@@ -700,6 +710,14 @@ mod tests {
             assert_eq!(placement_cap(budget, true), budget / 10 * 8, "budget {} MB", budget >> 20);
             assert_eq!(placement_cap(budget, false), budget / 10 * 8);
         }
+    }
+
+    #[test]
+    fn a_four_gb_card_caps_placeable_copies_to_protect_vram() {
+        let four_gb = 3367 << 20;
+        let six_gb = 5226 << 20;
+        assert_eq!(placement_cap(four_gb, false), four_gb / 2);
+        assert_eq!(placement_cap(six_gb, false), six_gb / 10 * 8);
     }
 
     #[test]

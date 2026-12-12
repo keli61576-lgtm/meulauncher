@@ -1226,6 +1226,76 @@ function renderPerformanceTab(): string {
         attr: 'data-launch-bool="useMfgUnlocker"',
       }),
     },
+    {
+      id: 'launch:submitAhead',
+      title: 'Envio Assincrono em Thread Dedicada (Submit Ahead)',
+      desc: 'Move a preparacao e envio das command lists DX12 para uma thread dedicada, aliviando a thread principal do jogo.',
+      matchText: 'submit ahead envio assincrono thread dx12 cpu',
+      resetField: 'submitAhead',
+      curLabel: config.launch.submitAhead ? 'Ligado' : 'Desligado',
+      controlHtml: renderToggleControl({
+        id: 'launch:submitAhead',
+        checked: config.launch.submitAhead,
+        labelText: config.launch.submitAhead ? 'Ligado' : 'Desligado',
+        attr: 'data-launch-bool="submitAhead"',
+      }),
+    },
+    {
+      id: 'launch:thinPcores',
+      title: 'Fixar Tradutores DX12 nos P-Cores (CPUs Hibridas)',
+      desc: 'Evita que tradutores de lista caiam nos E-cores lentos em processadores Intel 12a+ geracao, reduzindo esperas de CPU.',
+      matchText: 'pcores ecores intel hibrido tradutores thin cores',
+      resetField: 'thinPcores',
+      curLabel: config.launch.thinPcores ? 'Ligado' : 'Desligado',
+      controlHtml: renderToggleControl({
+        id: 'launch:thinPcores',
+        checked: config.launch.thinPcores,
+        labelText: config.launch.thinPcores ? 'Ligado' : 'Desligado',
+        attr: 'data-launch-bool="thinPcores"',
+      }),
+    },
+    {
+      id: 'launch:fastEarlySend',
+      title: 'Envio Antecipado de Comandos a GPU (Overlap CPU/GPU)',
+      desc: 'Divide submissoes grandes para a GPU comecar a renderizar antes da CPU terminar todo o quadro.',
+      matchText: 'envio antecipado gpu overlap cpu send prepared',
+      resetField: 'fastEarlySend',
+      curLabel: config.launch.fastEarlySend ? 'Ligado' : 'Desligado',
+      controlHtml: renderToggleControl({
+        id: 'launch:fastEarlySend',
+        checked: config.launch.fastEarlySend,
+        labelText: config.launch.fastEarlySend ? 'Ligado' : 'Desligado',
+        attr: 'data-launch-bool="fastEarlySend"',
+      }),
+    },
+    {
+      id: 'launch:compactTexBlocks',
+      title: 'Blocos Compactos de Textura (16 MB - Menos VRAM Ociosa)',
+      desc: 'Reduz o tamanho do bloco do alocador de 32 MB para 16 MB, liberando VRAM ociosa sem alterar qualidade visual.',
+      matchText: 'blocos compactos textura 16 mb vram ociosa heap',
+      resetField: 'compactTexBlocks',
+      curLabel: config.launch.compactTexBlocks ? 'Ligado' : 'Desligado',
+      controlHtml: renderToggleControl({
+        id: 'launch:compactTexBlocks',
+        checked: config.launch.compactTexBlocks,
+        labelText: config.launch.compactTexBlocks ? 'Ligado' : 'Desligado',
+        attr: 'data-launch-bool="compactTexBlocks"',
+      }),
+    },
+    {
+      id: 'launch:quietHitchLog',
+      title: 'Silenciar Spam de Logs Hitch por Quadro',
+      desc: 'Desativa alertas de frame lento por quadro durante gameplay normal para poupar CPU e IPC.',
+      matchText: 'silenciar logs hitch stderr ipc cpu',
+      resetField: 'quietHitchLog',
+      curLabel: config.launch.quietHitchLog ? 'Ligado' : 'Desligado',
+      controlHtml: renderToggleControl({
+        id: 'launch:quietHitchLog',
+        checked: config.launch.quietHitchLog,
+        labelText: config.launch.quietHitchLog ? 'Ligado' : 'Desligado',
+        attr: 'data-launch-bool="quietHitchLog"',
+      }),
+    },
   ]
 
   const filteredMem = memRows.filter(
@@ -2138,6 +2208,21 @@ async function resetFocusedItem(): Promise<void> {
       case 'useMfgUnlocker':
         config.launch.useMfgUnlocker = defLaunch.useMfgUnlocker
         break
+      case 'submitAhead':
+        config.launch.submitAhead = defLaunch.submitAhead
+        break
+      case 'thinPcores':
+        config.launch.thinPcores = defLaunch.thinPcores
+        break
+      case 'fastEarlySend':
+        config.launch.fastEarlySend = defLaunch.fastEarlySend
+        break
+      case 'compactTexBlocks':
+        config.launch.compactTexBlocks = defLaunch.compactTexBlocks
+        break
+      case 'quietHitchLog':
+        config.launch.quietHitchLog = defLaunch.quietHitchLog
+        break
     }
     enqueueConfigSave(item.title)
     showToast(`"${item.title}" restaurado para o padrao.`)
@@ -2423,6 +2508,11 @@ function wireHandlers(): void {
         | 'asyncCompute'
         | 'lazyPipelines'
         | 'useMfgUnlocker'
+        | 'submitAhead'
+        | 'thinPcores'
+        | 'fastEarlySend'
+        | 'compactTexBlocks'
+        | 'quietHitchLog'
       config.launch[field] = !config.launch[field]
       enqueueConfigSave(field)
       render()

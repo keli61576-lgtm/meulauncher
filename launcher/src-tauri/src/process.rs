@@ -267,6 +267,11 @@ const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_MIP_BIAS",
     "LARP_KEPT_MIPS_MB",
     "LARP_DSTORAGE_CACHE_GB",
+    "LARP_SUBMIT_AHEAD",
+    "LARP_THIN_CORES",
+    "LARP_SEND_AS_PREPARED_MIN_WEIGHT",
+    "LARP_TEX_BLOCK_MB",
+    "LARP_HITCH_MS",
 ];
 
 /// A `LARP_*` variable (its name in upper case) the launcher owns: cleared before each launch
@@ -515,6 +520,21 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
     }
     if let Some(cap) = launch.dstorage_cache_gb {
         child.env("LARP_DSTORAGE_CACHE_GB", cap.to_string());
+    }
+    if launch.submit_ahead {
+        child.env("LARP_SUBMIT_AHEAD", "1");
+    }
+    if launch.thin_pcores {
+        child.env("LARP_THIN_CORES", "fast");
+    }
+    if launch.fast_early_send {
+        child.env("LARP_SEND_AS_PREPARED_MIN_WEIGHT", "128");
+    }
+    if launch.compact_tex_blocks {
+        child.env("LARP_TEX_BLOCK_MB", "16");
+    }
+    if launch.quiet_hitch_log {
+        child.env("LARP_HITCH_MS", "0");
     }
 
     child
@@ -1325,6 +1345,51 @@ mod tests {
         let child = prepare_command(&config, &root, Kind::Play).unwrap();
         let env: std::collections::HashMap<_, _> = child.get_envs().collect();
         assert_eq!(env[std::ffi::OsStr::new("LARP_SHADER_REPLACE")], Some(sibling.as_os_str()));
+    }
+
+    #[test]
+    fn native_engine_perf_flags_are_applied_and_toggleable() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("launcher");
+        let game = temp.path().join("game");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        let mut config = Config {
+            paths: config::Paths {
+                game_dir: game,
+                larp_exe: root.join("apex-core.exe"),
+                data_dir: temp.path().join("data"),
+                cache_dir: temp.path().join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let child_on = prepare_command(&config, &root, Kind::Play).unwrap();
+        let env_on: std::collections::HashMap<_, _> = child_on.get_envs().collect();
+        assert_eq!(env_on[std::ffi::OsStr::new("LARP_SUBMIT_AHEAD")], Some(std::ffi::OsStr::new("1")));
+        assert_eq!(env_on[std::ffi::OsStr::new("LARP_THIN_CORES")], Some(std::ffi::OsStr::new("fast")));
+        assert_eq!(env_on[std::ffi::OsStr::new("LARP_SEND_AS_PREPARED_MIN_WEIGHT")], Some(std::ffi::OsStr::new("128")));
+        assert_eq!(env_on[std::ffi::OsStr::new("LARP_TEX_BLOCK_MB")], Some(std::ffi::OsStr::new("16")));
+        assert_eq!(env_on[std::ffi::OsStr::new("LARP_HITCH_MS")], Some(std::ffi::OsStr::new("0")));
+
+        config.launch.submit_ahead = false;
+        config.launch.thin_pcores = false;
+        config.launch.fast_early_send = false;
+        config.launch.compact_tex_blocks = false;
+        config.launch.quiet_hitch_log = false;
+        let child_off = prepare_command(&config, &root, Kind::Play).unwrap();
+        let env_off: std::collections::HashMap<_, _> = child_off.get_envs().collect();
+        for key in [
+            "LARP_SUBMIT_AHEAD",
+            "LARP_THIN_CORES",
+            "LARP_SEND_AS_PREPARED_MIN_WEIGHT",
+            "LARP_TEX_BLOCK_MB",
+            "LARP_HITCH_MS",
+        ] {
+            assert!(!env_off.contains_key(std::ffi::OsStr::new(key)), "{key} should not be set when disabled");
+        }
     }
 
     #[test]

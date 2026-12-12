@@ -70,6 +70,11 @@ pub struct LaunchOptions {
     pub dstorage_cache_gb: Option<u64>,
     pub use_mfg_unlocker: bool,
     pub mfg_unlocker: PathBuf,
+    pub submit_ahead: bool,
+    pub thin_pcores: bool,
+    pub fast_early_send: bool,
+    pub compact_tex_blocks: bool,
+    pub quiet_hitch_log: bool,
 }
 
 impl Default for LaunchOptions {
@@ -105,6 +110,11 @@ impl Default for LaunchOptions {
             dstorage_cache_gb: None,
             use_mfg_unlocker: true,
             mfg_unlocker: PathBuf::new(),
+            submit_ahead: true,
+            thin_pcores: true,
+            fast_early_send: true,
+            compact_tex_blocks: true,
+            quiet_hitch_log: true,
         }
     }
 }
