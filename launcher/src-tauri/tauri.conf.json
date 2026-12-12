@@ -19,7 +19,7 @@
       "height": 740,
       "minWidth": 900,
       "minHeight": 600,
-      "backgroundColor": "#0b0e13"
+      "backgroundColor": "#342244"
     }],
     "security": {
       "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; connect-src ipc: http://ipc.localhost"
