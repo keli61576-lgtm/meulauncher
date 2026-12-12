@@ -464,6 +464,11 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
         pool_budget_mb = mb(pool_budget),
         refused,
         level,
+        copies_uploaded_mb = mb(crate::shadow::uploaded_copies()[1]),
+        copies_owned_mb = mb(crate::shadow::owned_copies()[1]),
+        copies_taken_mb = mb(crate::shadow::taken_copies()[1]),
+        copies_pc_mb = mb(a.pools[crate::hostmem::Pool::Copies as usize][crate::hostmem::Place::Pc as usize]),
+        bind_pc_mb = mb(a.pools[crate::hostmem::Pool::Bind as usize][crate::hostmem::Place::Pc as usize]),
         // (Each host pipeline's code lies in the card's memory in no pool:
         // what the driver holds grows with them.)
         pipelines = { let [made, loaded, ..] = crate::pipeline::host_counts(); made + loaded },
@@ -511,13 +516,13 @@ fn parse_bool_env(raw: Option<&str>) -> bool {
 /// When `LARP_PLACEABLE_ON_PC=1`, keep `Class::Placeable` title-memory
 /// copies in PC system memory so 4 GB cards preserve card VRAM for
 /// textures, geometry, and hardware RT structures.
-fn placeable_on_pc() -> bool {
+pub(crate) fn placeable_on_pc() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         let on = parse_bool_env(std::env::var("LARP_PLACEABLE_ON_PC").ok().as_deref());
         if on {
             tracing::info!(
-                "card memory: LARP_PLACEABLE_ON_PC=1, keeping placeable title-memory copies in PC memory to reserve VRAM for textures, geometry and RT"
+                "card memory: LARP_PLACEABLE_ON_PC=1, keeping placeable copies and bind scratch in PC memory to reserve VRAM for textures, geometry and RT"
             );
         }
         on

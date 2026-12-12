@@ -2904,11 +2904,13 @@ pub(crate) static SCRATCH_ON_CARD: [std::sync::atomic::AtomicU64; 2] = [const { 
 /// ([`SCRATCH_ON_CARD`]) if the host can, else upload memory.
 #[track_caller]
 fn scratch_buffer(host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-    if let Some(made) = host.card_mapped_buffer(Pool::Bind, size) {
-        crate::made::at("card-mapped buffer", size);
-        SCRATCH_ON_CARD[0].fetch_add(1, Ordering::Relaxed);
-        SCRATCH_ON_CARD[1].fetch_add(size, Ordering::Relaxed);
-        return Some(made);
+    if !crate::cardmem::placeable_on_pc() {
+        if let Some(made) = host.card_mapped_buffer(Pool::Bind, size) {
+            crate::made::at("card-mapped buffer", size);
+            SCRATCH_ON_CARD[0].fetch_add(1, Ordering::Relaxed);
+            SCRATCH_ON_CARD[1].fetch_add(size, Ordering::Relaxed);
+            return Some(made);
+        }
     }
     host.upload_buffer(Pool::Bind, size)
 }

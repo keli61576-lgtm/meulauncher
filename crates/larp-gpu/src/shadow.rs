@@ -2614,6 +2614,10 @@ impl Shadow {
         };
         let (buffer, object_direct) = match direct {
             Some((buffer, map)) => (buffer, Some(Box::new(objdirect::Direct::new(map)))),
+            None if crate::cardmem::placeable_on_pc() => {
+                let (buffer, _map) = host()?.shared_buffer(crate::hostmem::Pool::Copies, size)?;
+                (buffer, None)
+            }
             None => (host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?, None),
         };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
