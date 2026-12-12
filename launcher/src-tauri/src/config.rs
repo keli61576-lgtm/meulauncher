@@ -233,6 +233,12 @@ impl Config {
                     .ok()
                     .and_then(|exe| exe.parent().map(Path::to_owned));
                 let mut dirty = migrate_core_exe(&mut config.paths, beside.as_deref());
+                if !config.paths.shader_replace.as_os_str().is_empty()
+                    && !dir_has_shaders(&config.paths.shader_replace)
+                {
+                    config.paths.shader_replace = PathBuf::new();
+                    dirty = true;
+                }
                 let clamped = config.launch.subrender_workers.clamp(5, 8);
                 if clamped != config.launch.subrender_workers {
                     config.launch.subrender_workers = clamped;
@@ -453,6 +459,20 @@ pub fn validate_path(key: &str, path: &Path) -> Result<()> {
     Ok(())
 }
 
+pub fn dir_has_shaders(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let path = entry.path();
+        path.is_file()
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("dxil") || ext.eq_ignore_ascii_case("hlsl"))
+    })
+}
+
 pub fn migrate_core_exe(paths: &mut Paths, beside: Option<&Path>) -> bool {
     let current_name = paths
         .larp_exe
@@ -528,6 +548,31 @@ mod tests {
         .unwrap();
         let loaded = Config::load(dir.path()).unwrap();
         assert_eq!(loaded.launch.rt, "off");
+    }
+
+    #[test]
+    fn clears_empty_shader_replace_folder_on_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let empty_shaders = dir.path().join("empty_shaders");
+        let valid_shaders = dir.path().join("valid_shaders");
+        fs::create_dir_all(&empty_shaders).unwrap();
+        fs::create_dir_all(&valid_shaders).unwrap();
+        fs::write(valid_shaders.join("0000000000000001.compute.dxil"), b"dxil").unwrap();
+
+        let cfg_path = dir.path().join("launcher-config.json");
+        let json_empty = serde_json::json!({
+            "paths": { "shaderReplace": empty_shaders }
+        });
+        fs::write(&cfg_path, serde_json::to_vec(&json_empty).unwrap()).unwrap();
+        let loaded_empty = Config::load(dir.path()).unwrap();
+        assert!(loaded_empty.paths.shader_replace.as_os_str().is_empty());
+
+        let json_valid = serde_json::json!({
+            "paths": { "shaderReplace": valid_shaders }
+        });
+        fs::write(&cfg_path, serde_json::to_vec(&json_valid).unwrap()).unwrap();
+        let loaded_valid = Config::load(dir.path()).unwrap();
+        assert_eq!(loaded_valid.paths.shader_replace, valid_shaders);
     }
 
     #[test]

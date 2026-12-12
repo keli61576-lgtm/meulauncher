@@ -808,6 +808,11 @@ function renderHomeTab(): string {
                 <div class="vice-row-sub">${esc(val)}</div>
               </div>
               <div class="vice-row-control">
+                ${
+                  (item.key === 'bindings' || item.key === 'shaderReplace') && config!.paths[item.key]
+                    ? `<button type="button" class="vice-btn vice-btn-sm" data-clear-path="${item.key}" data-row-focus="${esc(id)}" title="Voltar para deteccao automatica">Auto</button>`
+                    : ''
+                }
                 <button type="button" class="vice-btn vice-btn-sm" data-pick="${item.key}" data-pick-file="${item.isFile ? '1' : '0'}" data-row-focus="${esc(id)}">Selecionar</button>
               </div>
             </div>
@@ -1177,6 +1182,48 @@ function renderPerformanceTab(): string {
         checked: config.launch.autoMinimize,
         labelText: config.launch.autoMinimize ? 'Ligado' : 'Desligado',
         attr: 'data-launch-bool="autoMinimize"',
+      }),
+    },
+    {
+      id: 'launch:asyncCompute',
+      title: 'Async Compute (Fila Assincrona GPU)',
+      desc: 'Executa passes de computacao em fila separada na GPU em paralelo com a fila grafica.',
+      matchText: 'async compute fila assincrona gpu',
+      resetField: 'asyncCompute',
+      curLabel: config.launch.asyncCompute ? 'Ligado' : 'Desligado',
+      controlHtml: renderToggleControl({
+        id: 'launch:asyncCompute',
+        checked: config.launch.asyncCompute,
+        labelText: config.launch.asyncCompute ? 'Ligado' : 'Desligado',
+        attr: 'data-launch-bool="asyncCompute"',
+      }),
+    },
+    {
+      id: 'launch:lazyPipelines',
+      title: 'Pipelines Sob Demanda (Menos RAM)',
+      desc: 'Adia pre-carregamento completo de pipelines no arranque para economizar memoria RAM.',
+      matchText: 'lazy pipelines sob demanda ram memoria',
+      resetField: 'lazyPipelines',
+      curLabel: config.launch.lazyPipelines ? 'Ligado' : 'Desligado',
+      controlHtml: renderToggleControl({
+        id: 'launch:lazyPipelines',
+        checked: config.launch.lazyPipelines,
+        labelText: config.launch.lazyPipelines ? 'Ligado' : 'Desligado',
+        attr: 'data-launch-bool="lazyPipelines"',
+      }),
+    },
+    {
+      id: 'launch:useMfgUnlocker',
+      title: 'Desbloqueador MFG / Frame Gen (Streamline)',
+      desc: 'Carrega MFGUnlocker.dll para Frame Generation multiplo; desligue para reduzir overhead quando Frame Gen estiver desligado.',
+      matchText: 'mfg unlocker frame gen streamline dll',
+      resetField: 'useMfgUnlocker',
+      curLabel: config.launch.useMfgUnlocker ? 'Ligado' : 'Desligado',
+      controlHtml: renderToggleControl({
+        id: 'launch:useMfgUnlocker',
+        checked: config.launch.useMfgUnlocker,
+        labelText: config.launch.useMfgUnlocker ? 'Ligado' : 'Desligado',
+        attr: 'data-launch-bool="useMfgUnlocker"',
       }),
     },
   ]
@@ -2082,6 +2129,15 @@ async function resetFocusedItem(): Promise<void> {
       case 'autoMinimize':
         config.launch.autoMinimize = defLaunch.autoMinimize
         break
+      case 'asyncCompute':
+        config.launch.asyncCompute = defLaunch.asyncCompute
+        break
+      case 'lazyPipelines':
+        config.launch.lazyPipelines = defLaunch.lazyPipelines
+        break
+      case 'useMfgUnlocker':
+        config.launch.useMfgUnlocker = defLaunch.useMfgUnlocker
+        break
     }
     enqueueConfigSave(item.title)
     showToast(`"${item.title}" restaurado para o padrao.`)
@@ -2256,6 +2312,20 @@ function wireHandlers(): void {
     }
   })
 
+  document.querySelectorAll<HTMLButtonElement>('[data-clear-path]').forEach((btn) => {
+    btn.onclick = async (ev) => {
+      ev.stopPropagation()
+      if (!config) return
+      const key = btn.dataset.clearPath as keyof Paths
+      config.paths[key] = ''
+      await refreshPathsValidation()
+      if (key === 'bindings') await refreshBindings()
+      enqueueConfigSave('caminhos')
+      showToast('Caminho restaurado para deteccao automatica.')
+      render()
+    }
+  })
+
   document.querySelectorAll<HTMLButtonElement>('[data-action]').forEach((btn) => {
     btn.onclick = () => {
       void handleAction(btn.dataset.action)
@@ -2350,6 +2420,9 @@ function wireHandlers(): void {
         | 'perfOverlay'
         | 'skipIntro'
         | 'autoMinimize'
+        | 'asyncCompute'
+        | 'lazyPipelines'
+        | 'useMfgUnlocker'
       config.launch[field] = !config.launch[field]
       enqueueConfigSave(field)
       render()

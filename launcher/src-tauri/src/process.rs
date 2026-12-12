@@ -315,18 +315,34 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         .env("LARP_GAME_DIR", &paths.game_dir)
         .env("LARP_CACHE_DIR", &paths.cache_dir);
     let source_shaders = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
-    let shader_replace = if !paths.shader_replace.as_os_str().is_empty() {
-        if !paths.shader_replace.is_dir() {
-            anyhow::bail!(
-                "The configured shader-replace folder does not exist: {}. Extract the full vodka-win64.zip archive or fix Shader Replacements in Settings -> Advanced.",
-                paths.shader_replace.display()
-            );
-        }
+    let has_custom_shaders = !paths.shader_replace.as_os_str().is_empty()
+        && paths.shader_replace.is_dir()
+        && config::dir_has_shaders(&paths.shader_replace);
+    if !paths.shader_replace.as_os_str().is_empty()
+        && !paths.shader_replace.is_dir()
+        && !root.join("shader-replace").is_dir()
+        && !source_shaders.is_dir()
+    {
+        anyhow::bail!(
+            "The configured shader-replace folder does not exist: {}. Extract the full vodka-win64.zip archive or fix Shader Replacements in Settings -> Advanced.",
+            paths.shader_replace.display()
+        );
+    }
+    let shader_replace = if has_custom_shaders {
         Some(paths.shader_replace.clone())
     } else {
-        [root.join("shader-replace"), source_shaders]
+        [root.join("shader-replace"), source_shaders.clone()]
             .into_iter()
-            .find(|path| path.is_dir())
+            .find(|path| path.is_dir() && config::dir_has_shaders(path))
+            .or_else(|| {
+                (!paths.shader_replace.as_os_str().is_empty() && paths.shader_replace.is_dir())
+                    .then(|| paths.shader_replace.clone())
+            })
+            .or_else(|| {
+                [root.join("shader-replace"), source_shaders]
+                    .into_iter()
+                    .find(|path| path.is_dir())
+            })
     };
     let Some(dir) = shader_replace else {
         anyhow::bail!(
@@ -443,8 +459,9 @@ fn prepare_command(config: &Config, root: &Path, kind: Kind) -> Result<Command> 
         child.env("LARP_OWNED", owned.join(","));
     }
 
+    let rt_mode = if launch.rt == "off" { "off" } else { "hardware" };
     child
-        .env("LARP_RT", "hardware")
+        .env("LARP_RT", rt_mode)
         .env(
             "LARP_SUBRENDER_WORKERS",
             launch.subrender_workers.to_string(),
@@ -1249,6 +1266,65 @@ mod tests {
         for key in &set {
             assert!(is_managed_larp_env(key), "{key} is set by prepare_command but not managed");
         }
+    }
+
+    #[test]
+    fn play_respects_rt_off_launch_option() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("launcher");
+        let game = temp.path().join("game");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        let mut config = Config {
+            paths: config::Paths {
+                game_dir: game,
+                larp_exe: root.join("apex-core.exe"),
+                data_dir: temp.path().join("data"),
+                cache_dir: temp.path().join("cache"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        config.launch.rt = "off".into();
+        let child_off = prepare_command(&config, &root, Kind::Play).unwrap();
+        let env_off: std::collections::HashMap<_, _> = child_off.get_envs().collect();
+        assert_eq!(env_off[std::ffi::OsStr::new("LARP_RT")], Some(std::ffi::OsStr::new("off")));
+
+        config.launch.rt = "hardware".into();
+        let child_hw = prepare_command(&config, &root, Kind::Play).unwrap();
+        let env_hw: std::collections::HashMap<_, _> = child_hw.get_envs().collect();
+        assert_eq!(env_hw[std::ffi::OsStr::new("LARP_RT")], Some(std::ffi::OsStr::new("hardware")));
+    }
+
+    #[test]
+    fn empty_shader_replace_falls_back_to_sibling_folder() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("launcher");
+        let game = temp.path().join("game");
+        let empty_custom = temp.path().join("empty_shader");
+        let sibling = root.join("shader-replace");
+        fs::create_dir_all(&game).unwrap();
+        fs::create_dir_all(&empty_custom).unwrap();
+        fs::create_dir_all(&sibling).unwrap();
+        fs::write(game.join(GAME_EXE), b"exe").unwrap();
+        fs::write(sibling.join("0000000000000001.compute.dxil"), b"dxil").unwrap();
+
+        let config = Config {
+            paths: config::Paths {
+                game_dir: game,
+                larp_exe: root.join("apex-core.exe"),
+                data_dir: temp.path().join("data"),
+                cache_dir: temp.path().join("cache"),
+                shader_replace: empty_custom,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let child = prepare_command(&config, &root, Kind::Play).unwrap();
+        let env: std::collections::HashMap<_, _> = child.get_envs().collect();
+        assert_eq!(env[std::ffi::OsStr::new("LARP_SHADER_REPLACE")], Some(sibling.as_os_str()));
     }
 
     #[test]
