@@ -1084,7 +1084,7 @@ function renderPerformanceTab(): string {
     {
       id: 'launch:rt',
       title: 'Ray Tracing da Camada',
-      desc: 'Desligar evita construir estruturas BVH/TLAS pesadas e economiza centenas de MB de VRAM.',
+      desc: 'Hardware DXR 1.1 e necessario para iluminacao correta de interiores e cutscenes; Desligado economiza VRAM mas escurece interiores.',
       matchText: 'ray tracing rt bvh tlas dxr',
       resetField: 'rt',
       curLabel: config.launch.rt === 'off' ? 'Desligado' : 'Hardware DXR 1.1',
@@ -1294,6 +1294,20 @@ function renderPerformanceTab(): string {
         checked: config.launch.quietHitchLog,
         labelText: config.launch.quietHitchLog ? 'Ligado' : 'Desligado',
         attr: 'data-launch-bool="quietHitchLog"',
+      }),
+    },
+    {
+      id: 'launch:placeableOnPc',
+      title: 'Manter Copies na RAM do PC (Economia ~630 MB VRAM)',
+      desc: 'Mantem copias auxiliares na RAM do sistema em placas de 4 GB para reservar VRAM rapida as texturas, geometria e RT Hardware sem perda visual.',
+      matchText: 'copies ram pc 4gb economia vram placeable',
+      resetField: 'placeableOnPc',
+      curLabel: config.launch.placeableOnPc ? 'Ligado' : 'Desligado',
+      controlHtml: renderToggleControl({
+        id: 'launch:placeableOnPc',
+        checked: config.launch.placeableOnPc,
+        labelText: config.launch.placeableOnPc ? 'Ligado' : 'Desligado',
+        attr: 'data-launch-bool="placeableOnPc"',
       }),
     },
   ]
@@ -2223,6 +2237,9 @@ async function resetFocusedItem(): Promise<void> {
       case 'quietHitchLog':
         config.launch.quietHitchLog = defLaunch.quietHitchLog
         break
+      case 'placeableOnPc':
+        config.launch.placeableOnPc = defLaunch.placeableOnPc
+        break
     }
     enqueueConfigSave(item.title)
     showToast(`"${item.title}" restaurado para o padrao.`)
@@ -2513,6 +2530,7 @@ function wireHandlers(): void {
         | 'fastEarlySend'
         | 'compactTexBlocks'
         | 'quietHitchLog'
+        | 'placeableOnPc'
       config.launch[field] = !config.launch[field]
       enqueueConfigSave(field)
       render()

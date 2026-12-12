@@ -75,6 +75,7 @@ pub struct LaunchOptions {
     pub fast_early_send: bool,
     pub compact_tex_blocks: bool,
     pub quiet_hitch_log: bool,
+    pub placeable_on_pc: bool,
 }
 
 impl Default for LaunchOptions {
@@ -110,11 +111,12 @@ impl Default for LaunchOptions {
             dstorage_cache_gb: None,
             use_mfg_unlocker: true,
             mfg_unlocker: PathBuf::new(),
-            submit_ahead: true,
-            thin_pcores: true,
+            submit_ahead: false,
+            thin_pcores: false,
             fast_early_send: true,
             compact_tex_blocks: true,
             quiet_hitch_log: true,
+            placeable_on_pc: false,
         }
     }
 }

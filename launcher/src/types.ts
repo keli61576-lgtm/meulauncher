@@ -73,6 +73,7 @@ export interface LaunchOptions {
   fastEarlySend: boolean
   compactTexBlocks: boolean
   quietHitchLog: boolean
+  placeableOnPc: boolean
 }
 
 export interface Theme {

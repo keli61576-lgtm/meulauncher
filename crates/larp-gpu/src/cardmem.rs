@@ -500,6 +500,30 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
     f.used + grown + bytes <= f.target()
 }
 
+fn parse_bool_env(raw: Option<&str>) -> bool {
+    let Some(v) = raw else {
+        return false;
+    };
+    let v = v.trim();
+    v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
+}
+
+/// When `LARP_PLACEABLE_ON_PC=1`, keep `Class::Placeable` title-memory
+/// copies in PC system memory so 4 GB cards preserve card VRAM for
+/// textures, geometry, and hardware RT structures.
+fn placeable_on_pc() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_bool_env(std::env::var("LARP_PLACEABLE_ON_PC").ok().as_deref());
+        if on {
+            tracing::info!(
+                "card memory: LARP_PLACEABLE_ON_PC=1, keeping placeable title-memory copies in PC memory to reserve VRAM for textures, geometry and RT"
+            );
+        }
+        on
+    })
+}
+
 /// Whether a copy of title memory of `bytes` may be made in the card's
 /// memory instead of the PC's (`crate::shadow`): with it the use stays
 /// under four fifths of the budget ([`placement_cap`]). Copies are made as
@@ -508,6 +532,9 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// With no figures, it may. What was allowed since the frame's look is
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
+    if placeable_on_pc() {
+        return false;
+    }
     let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     refresh_look(&mut look);
     let Some(f) = look.figures else { return true };
@@ -557,6 +584,9 @@ fn upscaler_on() -> bool {
 }
 
 fn placement_room() -> u64 {
+    if placeable_on_pc() {
+        return 0;
+    }
     let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     refresh_look(&mut look);
     look.figures.map_or(0, |f| placement_room_since(f, look.placed, upscaler_on()))
@@ -718,6 +748,16 @@ mod tests {
         let six_gb = 5226 << 20;
         assert_eq!(placement_cap(four_gb, false), four_gb / 2);
         assert_eq!(placement_cap(six_gb, false), six_gb / 10 * 8);
+    }
+
+    #[test]
+    fn placeable_on_pc_env_parser_handles_on_and_off() {
+        assert!(parse_bool_env(Some("1")));
+        assert!(parse_bool_env(Some("true")));
+        assert!(parse_bool_env(Some(" ON ")));
+        assert!(!parse_bool_env(Some("0")));
+        assert!(!parse_bool_env(Some("off")));
+        assert!(!parse_bool_env(None));
     }
 
     #[test]
