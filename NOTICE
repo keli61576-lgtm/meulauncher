@@ -1,0 +1,21 @@
+Third-Party Notices & Attributions (GPL-3.0-or-later)
+=======================================================
+
+Apex Launcher (`apex-launcher.exe` / `apex-core.exe`) is distributed under the
+GNU General Public License v3.0 or later (`LICENSE`).
+
+It incorporates runtime, launcher, and control subsystems derived under GPL-3.0-or-later from:
+
+1. skuza-oss/vodka (`v0.6.1`)
+   - Repository: https://github.com/skuza-oss/vodka
+   - License: GPL-3.0-or-later
+
+2. Androtim/MiniXS (`v2.1.3-rc.1`)
+   - Repository: https://github.com/Androtim/MiniXS
+   - License: GPL-3.0-or-later
+   - Ported features:
+     * Modern PC keyboard/mouse default bindings (`Focus = CapsLock`, `LT = Mouse2, Z`,
+       `LB = Tab, Mouse4`, `RB = Q, Mouse5`, `Menu = Esc, P, M`, and `1/2/3/4`
+       phone/quick-slot bindings on `DpadUp`/`DpadDown`/`DpadLeft`/`DpadRight`).
+     * Sub-10 FPS slow-frame mouselook tolerance (`STALE_US = 1_000_000`,
+       `MINIGAME_LOCK_US = 1_500_000`).
