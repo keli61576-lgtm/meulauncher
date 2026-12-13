@@ -422,6 +422,59 @@ pub(crate) fn twin_resource<'a>(
     twin.map(|t| unsafe { &*std::ptr::from_ref(&t.colour.texture) })
 }
 
+/// The flattened subresources a barrier's range `sub` names in a texture of
+/// `shape` (mips, slices, planes), none outside it. The range is
+/// `[first mip, mips, first slice, slices, first plane, planes]`, a count of
+/// `u32::MAX` being all that remain past the first; a mip count of 0 names
+/// one subresource, `sub[0]`, by its index (`u32::MAX`: every one). Summed
+/// unchecked, a first mip or slice past 0 with all that remain wrapped (the
+/// range then named nothing, or the wrong subresources).
+pub(crate) fn subresources_named(sub: [u32; 6], shape: [u32; 3]) -> Vec<u32> {
+    let [mips, slices, planes] = shape;
+    let Some(count) = mips.checked_mul(slices).and_then(|n| n.checked_mul(planes)) else {
+        return Vec::new();
+    };
+    if sub[1] == 0 {
+        return match sub[0] {
+            u32::MAX => (0..count).collect(),
+            index if index < count => vec![index],
+            _ => Vec::new(),
+        };
+    }
+    let end = |first: u32, n: u32, most: u32| first.saturating_add(n).min(most);
+    let (mip_end, slice_end, plane_end) = (
+        end(sub[0], sub[1], mips),
+        end(sub[2], sub[3], slices),
+        end(sub[4], sub[5], planes),
+    );
+    let mut named = Vec::new();
+    for plane in sub[4]..plane_end {
+        for slice in sub[2]..slice_end {
+            for mip in sub[0]..mip_end {
+                named.push(mip + slice * mips + plane * mips * slices);
+            }
+        }
+    }
+    named
+}
+
+#[test]
+fn a_barrier_range_names_only_subresources_of_its_texture() {
+    // 4 mips, 3 slices, 1 plane.
+    let shape = [4, 3, 1];
+    assert_eq!(subresources_named([1, 2, 1, 2, 0, 1], shape), [5, 6, 9, 10]);
+    // All that remain after a first mip or slice past 0.
+    assert_eq!(subresources_named([1, u32::MAX, 0, 1, 0, 1], shape), [1, 2, 3]);
+    assert_eq!(subresources_named([0, 1, 1, u32::MAX, 0, 1], shape), [4, 8]);
+    assert_eq!(subresources_named([3, u32::MAX, 2, u32::MAX, 0, u32::MAX], shape), [11]);
+    // One by its index, inside the texture or not, and every one.
+    assert_eq!(subresources_named([11, 0, 0, 0, 0, 0], shape), [11]);
+    assert!(subresources_named([12, 0, 0, 0, 0, 0], shape).is_empty());
+    assert_eq!(subresources_named([u32::MAX, 0, 0, 0, 0, 0], shape).len(), 12);
+    // A second plane follows the first's subresources.
+    assert_eq!(subresources_named([0, 1, 0, 1, 1, 1], [2, 2, 2]), [4]);
+}
+
 /// The texture of the twin of the depth plane of `this`, a depth texture
 /// with a stencil plane, for the unordered access views of that plane.
 pub(crate) fn twin_plane_resource<'a>(
@@ -1945,23 +1998,19 @@ impl HostTexture {
             layouts.each.clear();
             return;
         }
+        let named = subresources_named(sub, self.shape);
+        if named.is_empty() {
+            return;
+        }
         if layouts.each.is_empty() {
             if layouts.all == layout {
                 return;
             }
             layouts.each = vec![layouts.all; (mips * slices * planes) as usize];
         }
-        if sub[1] == 0 {
-            if let Some(l) = layouts.each.get_mut(sub[0] as usize) {
+        for index in named {
+            if let Some(l) = layouts.each.get_mut(index as usize) {
                 *l = layout;
-            }
-        } else {
-            for plane in sub[4]..(sub[4] + sub[5]).min(planes) {
-                for slice in sub[2]..(sub[2] + sub[3]).min(slices) {
-                    for mip in sub[0]..(sub[0] + sub[1]).min(mips) {
-                        layouts.each[(mip + slice * mips + plane * mips * slices) as usize] = layout;
-                    }
-                }
             }
         }
         if layouts.each.iter().all(|&l| l == layout) {
@@ -3216,10 +3265,34 @@ pub(crate) fn first_mip(view: &[u32]) -> u32 {
 /// The resource for a texture placed at `address` with the resource
 /// description `desc` (as words), made on first use.
 pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
+    const TLS_CAP: usize = 16_384;
+    thread_local! {
+        static TLS: std::cell::RefCell<std::collections::HashMap<(u64, [u32; 14]), usize>> =
+            std::cell::RefCell::new(std::collections::HashMap::with_capacity(256));
+    }
     #[cfg(feature = "diagnostics")]
     let raw = *desc;
     let key = placed_desc_key(desc);
     let desc = &key;
+    #[cfg(feature = "diagnostics")]
+    let track_raw = raw != key;
+    #[cfg(not(feature = "diagnostics"))]
+    let track_raw = false;
+    let tls_on = crate::perf_flags::texture_at_cache();
+    if tls_on && !track_raw && let Some(hit) = TLS.with(|c| c.borrow().get(&(address, *desc)).copied()) {
+        return Some(hit as This);
+    }
+    let tls_remember = |r: usize| {
+        if tls_on {
+            TLS.with(|c| {
+                let mut c = c.borrow_mut();
+                if c.len() >= TLS_CAP {
+                    c.clear();
+                }
+                c.insert((address, *desc), r);
+            });
+        }
+    };
     let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     // How many resources the filler alone would have added (a count for
     // the log: `placed_filler_twins`).
@@ -3239,6 +3312,8 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         }
     }
     if let Some(&r) = map.get(&(address, *desc)) {
+        drop(map);
+        tls_remember(r);
         return Some(r as This);
     }
     // SAFETY: 56 bytes in the description's layout.
@@ -3280,6 +3355,8 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
             crate::texevents::object_created(out, Creation::PlacedView);
         }
     }
+    drop(map);
+    tls_remember(out as usize);
     Some(out)
 }
 

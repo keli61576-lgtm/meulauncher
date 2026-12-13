@@ -88,6 +88,18 @@ pub(crate) fn upload_heap_retain() -> bool {
     env_bool(&ON, "LARP_UPLOAD_HEAP_RETAIN", "bounded upload heap reserve")
 }
 
+/// Thread-local fast-path cache for immutable placed-texture lookups
+/// (`crate::resource::texture_at`, `LARP_TEXTURE_AT_CACHE`, default on).
+#[inline]
+pub(crate) fn texture_at_cache() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_TEXTURE_AT_CACHE",
+        "per-thread placed-texture lookup cache",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;

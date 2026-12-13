@@ -5332,6 +5332,15 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             if old.is_some() {
                 crate::descriptor::stage::changed(key.0, entry.end);
             }
+            // A copy with a card side is in the list of those the sends
+            // bring up to date (`card_dirty`) before any other thread can
+            // find it: a write between its publishing and its listing was
+            // seen a send late (the card side used stale meanwhile). The
+            // list's lock is taken under the table's and never the other
+            // way round.
+            if copy.card.is_some() {
+                CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&copy));
+            }
             entry.shadow = Some(copy.clone());
             drop(map);
             match sends {
@@ -5341,9 +5350,6 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             }
             if let Some(old) = old {
                 crate::host::retire(old);
-            }
-            if copy.card.is_some() {
-                CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&copy));
             }
             crate::cardmem::placeline::note(&copy);
             note_small(&copy);
