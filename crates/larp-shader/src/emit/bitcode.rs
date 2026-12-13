@@ -1776,7 +1776,7 @@ mod tests {
         let two = m.f32(0x4000_0000);
         let zero_i = m.i32(0);
         let abs_mask = m.i32(0x7fff_ffff);
-        let neg_mask = m.i32(0x8000_0000u32 as i32);
+        let neg_mask = m.i32(0x8000_0000);
 
         let rcp = m.bin(b, Bin::SDiv, one, two);
         let as_int = m.cast(b, Cast::Bitcast, rcp, i32t);
