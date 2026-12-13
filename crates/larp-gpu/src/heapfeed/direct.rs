@@ -59,16 +59,17 @@ use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::Relaxed, Orderin
 /// size from address 0.
 const SPAN: usize = 64 << 10;
 
-/// `LARP_HEAP_DIRECT` (default on; set `0` or `off` to disable): whether the
-/// fed heap is requested in CPU-mapped card memory (`D3D12_HEAP_TYPE_GPU_UPLOAD`).
-/// Hosts without GPU upload heaps fall back to the copy queue regardless.
+/// `LARP_HEAP_DIRECT=1` (opt-in, default off): whether the fed heap is requested
+/// in CPU-mapped card memory (`D3D12_HEAP_TYPE_GPU_UPLOAD`). Hosts without GPU
+/// upload heaps fall back to the copy queue regardless. Read once.
 pub(crate) fn wanted() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    crate::perf_flags::env_bool(
-        &ON,
-        "LARP_HEAP_DIRECT",
-        "direct CPU writes into GPU_UPLOAD fed heap",
-    )
+    *ON.get_or_init(|| {
+        std::env::var("LARP_HEAP_DIRECT").is_ok_and(|v| {
+            let v = v.trim();
+            v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
+        })
+    })
 }
 
 /// Whether the fed heap may be made in CPU-mapped card memory: requires

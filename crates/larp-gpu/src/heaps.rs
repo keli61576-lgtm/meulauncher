@@ -167,6 +167,12 @@ const KINDS: usize = 5;
 const SMALL_CARD_HEAP: u64 = 64 << 20;
 const SMALL_CARD: u64 = 10 << 30;
 
+/// Smaller `Kind::Card` VRAM heap on cards under [`TINY_CARD`] (<= 4 GB class)
+/// so transient RT scratch buffers and spares pin at most 32 MiB per heap
+/// instead of 64 MiB, while still holding [`MOST`] (`32 MiB`) buffers.
+const TINY_CARD_HEAP: u64 = 32 << 20;
+const TINY_CARD: u64 = 5 << 30;
+
 /// The heap size for a card of `dedicated` bytes of its own memory (0:
 /// unknown).
 /// (LarpCity PR #5691.)
@@ -174,23 +180,42 @@ fn heap_size_for(dedicated: u64) -> u64 {
     if dedicated != 0 && dedicated < SMALL_CARD { SMALL_CARD_HEAP } else { HEAP }
 }
 
-/// The heaps' size for the run, by the adapter's memory at the first heap.
-/// (LarpCity PR #5691.)
-fn heap_size() -> u64 {
-    static SIZE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    if let Some(&size) = SIZE.get() {
+fn card_heap_size_for(dedicated: u64) -> u64 {
+    if dedicated != 0 && dedicated < TINY_CARD {
+        TINY_CARD_HEAP
+    } else {
+        heap_size_for(dedicated)
+    }
+}
+
+fn cached_heap_size(cell: &std::sync::OnceLock<u64>, pick: fn(u64) -> u64) -> u64 {
+    if let Some(&size) = cell.get() {
         return size;
     }
     // Before the host is made the default, not kept: each heap keeps its own size.
     let Some(host) = crate::host::host() else { return HEAP };
-    *SIZE.get_or_init(|| heap_size_for(host.adapter_memory()))
+    *cell.get_or_init(|| pick(host.adapter_memory()))
+}
+
+/// The heaps' size for the run, by the adapter's memory at the first heap.
+/// (LarpCity PR #5691.)
+fn heap_size() -> u64 {
+    static SIZE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    cached_heap_size(&SIZE, heap_size_for)
+}
+
+fn card_heap_size() -> u64 {
+    static SIZE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    cached_heap_size(&SIZE, card_heap_size_for)
 }
 
 /// The size of a new heap of `kind`: [`FIXED_TILE_HEAP`] for tiles that
-/// never move, else [`heap_size`] (smaller on a card under [`SMALL_CARD`]).
+/// never move, [`card_heap_size`] for `Kind::Card`, else [`heap_size`]
+/// (smaller on a card under [`SMALL_CARD`]).
 fn heap_size_of(kind: Kind) -> u64 {
     match kind {
         Kind::CardTilesFixed => FIXED_TILE_HEAP,
+        Kind::Card => card_heap_size(),
         _ => heap_size(),
     }
 }
@@ -623,7 +648,12 @@ mod tests {
         assert!(matches!(Kind::CardTilesFixed.place(), crate::hostmem::Place::Card));
         assert_eq!(Kind::CardTilesFixed as usize, KINDS - 1);
         assert_eq!(heap_size_of(Kind::CardTilesFixed), FIXED_TILE_HEAP);
-        assert_eq!(heap_size_of(Kind::Card), heap_size());
+        assert_eq!(heap_size_of(Kind::Card), card_heap_size());
+        assert!(
+            card_heap_size() == HEAP
+                || card_heap_size() == SMALL_CARD_HEAP
+                || card_heap_size() == TINY_CARD_HEAP
+        );
         // (LarpCity PR #5691: HEAP on a large card, SMALL_CARD_HEAP under 10 GiB.)
         assert!(heap_size() == HEAP || heap_size() == SMALL_CARD_HEAP);
         // The fixed chunks (a structure's 64 KiB tile, the positions' pool's 1 MiB) fit,
@@ -649,6 +679,28 @@ mod tests {
         assert_eq!(heap_size_for(0), HEAP);
         assert!(SMALL_CARD_HEAP >= 2 * MOST);
         assert_eq!(SMALL_CARD_HEAP % STEP, 0);
+        assert_eq!(card_heap_size_for(4 << 30), TINY_CARD_HEAP);
+        assert_eq!(card_heap_size_for(6 << 30), SMALL_CARD_HEAP);
+        assert_eq!(card_heap_size_for(12 << 30), HEAP);
+        assert_eq!(card_heap_size_for(0), HEAP);
+        assert!(TINY_CARD_HEAP >= MOST);
+        assert_eq!(TINY_CARD_HEAP % STEP, 0);
+    }
+
+    #[test]
+    fn small_bind_buffers_use_fixed_heaps_so_they_do_not_pin_card_heaps() {
+        assert_eq!(
+            buffer_kind(Kind::Card, crate::hostmem::Pool::Bind, 64 << 10),
+            Kind::CardTilesFixed
+        );
+        assert_eq!(
+            buffer_kind(Kind::Card, crate::hostmem::Pool::Bind, 8 << 20),
+            Kind::Card
+        );
+        assert_eq!(
+            buffer_kind(Kind::Card, crate::hostmem::Pool::RayTracing, 64 << 10),
+            Kind::Card
+        );
     }
 
     #[test]
@@ -731,6 +783,18 @@ impl Piece {
     }
 }
 
+/// Small `Pool::Bind` buffers (`indirect_scratch`, 64 KiB+) live until reset
+/// on multiple lists; placing those under `FIXED_TILE_HEAP` in `CardTilesFixed`
+/// keeps them from pinning whole 32-64 MiB `Kind::Card` heaps.
+fn buffer_kind(kind: Kind, pool: crate::hostmem::Pool, len: u64) -> Kind {
+    match kind {
+        Kind::Card if pool == crate::hostmem::Pool::Bind && len <= FIXED_TILE_HEAP => {
+            Kind::CardTilesFixed
+        }
+        _ => kind,
+    }
+}
+
 /// A buffer of `size` bytes of `kind` for `pool`, placed in a heap of ours,
 /// starting in `state` with `flags`; `None` where it is too large for one
 /// or no heap can be made (the caller makes a committed one, as before).
@@ -745,6 +809,7 @@ pub(crate) fn buffer(
     flags: D3D12_RESOURCE_FLAGS,
 ) -> Option<ID3D12Resource> {
     let normal_len = size.max(1).next_multiple_of(STEP);
+    let kind = buffer_kind(kind, pool, normal_len);
     let mut len = normal_len;
     let mut selected: Option<(ID3D12Resource, usize, u64)> = None;
 

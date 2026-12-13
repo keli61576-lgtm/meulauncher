@@ -79,6 +79,20 @@ const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 /// How long a mapped chunk stands with no user before it is unmapped, in microseconds.
 const IDLE_US: u64 = 2_000_000;
 
+/// Shorter idle window when card memory is above its target (`crate::cardmem`),
+/// returning cold `Geometry` (4 MiB) and `RayTracing` chunks 8x faster while
+/// still spanning multiple frames so immediate reuse does not thrash.
+const IDLE_PRESSURE_US: u64 = 250_000;
+
+fn idle_timeout_for(over_target: bool) -> u64 {
+    if over_target { IDLE_PRESSURE_US } else { IDLE_US }
+}
+
+fn idle_timeout_us() -> u64 {
+    let over_target = crate::cardmem::figures().is_some_and(|f| f.used > f.target());
+    idle_timeout_for(over_target)
+}
+
 /// What a buffer is for, for the counts.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(usize)]
@@ -416,7 +430,8 @@ fn release(r: &mut Registry, id: u64, first: u32, last: u32) {
             k.idle_at = Some(now);
             idle.push_back((now, id, c));
             if let Some(&(front_at, _, _)) = idle.front() {
-                NEXT_IDLE_US.store(front_at.saturating_add(IDLE_US), Ordering::Release);
+                let idle_us = idle_timeout_us();
+                NEXT_IDLE_US.store(front_at.saturating_add(idle_us), Ordering::Release);
             }
         } else {
             entry.chunks.remove(&c);
@@ -483,8 +498,9 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPPED[e.class as usize].fetch_add(1, Ordering::Relaxed);
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
+        let idle_us = idle_timeout_us();
         while let Some(&(at, id, c)) = idle.front() {
-            if at + IDLE_US > now {
+            if at.saturating_add(idle_us) > now {
                 break;
             }
             idle.pop_front();
@@ -518,7 +534,7 @@ pub(crate) fn send(host: &crate::host::Host) {
         }
         URGENT.store(!to_map.is_empty() || !dead.is_empty(), Ordering::Release);
         NEXT_IDLE_US.store(
-            idle.front().map_or(u64::MAX, |&(at, _, _)| at.saturating_add(IDLE_US)),
+            idle.front().map_or(u64::MAX, |&(at, _, _)| at.saturating_add(idle_us)),
             Ordering::Release,
         );
     }
@@ -647,7 +663,14 @@ pub(crate) fn counts(class: Class) -> Counts {
 
 #[cfg(test)]
 mod tests {
-    use super::{TileRun, coalesce_runs};
+    use super::{IDLE_PRESSURE_US, IDLE_US, TileRun, coalesce_runs, idle_timeout_for};
+
+    #[test]
+    fn idle_timeout_shrinks_under_pressure() {
+        assert_eq!(idle_timeout_for(false), IDLE_US);
+        assert_eq!(idle_timeout_for(true), IDLE_PRESSURE_US);
+        assert!(IDLE_PRESSURE_US < IDLE_US);
+    }
 
     #[test]
     fn coalesce_contiguous_mapped_and_null_runs() {
