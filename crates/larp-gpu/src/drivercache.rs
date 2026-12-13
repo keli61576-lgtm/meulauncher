@@ -66,7 +66,6 @@ fn run(every: u64, trim: bool) {
     unsafe {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE);
     }
-    crate::host::background_thread(true);
     let mut done: Vec<CacheView> = Vec::new();
     for look in 1..=LOOKS {
         std::thread::sleep(Duration::from_secs(every));

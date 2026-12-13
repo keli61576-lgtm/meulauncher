@@ -2462,13 +2462,6 @@ fn host_texture(
             // (One placed in the alias pool's heap is counted with the heap.)
             if !pooled.get() {
                 crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &t);
-                if d.flags & (TARGET | DEPTH | UNORDERED) != 0 {
-                    crate::cardmem::set_residency_priority(
-                        &host.device,
-                        &t,
-                        windows::Win32::Graphics::Direct3D12::D3D12_RESIDENCY_PRIORITY_HIGH,
-                    );
-                }
             }
             name(&t, !casts.is_empty());
             crate::host::note_texture(what, &t);
