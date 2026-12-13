@@ -1918,6 +1918,8 @@ mod upload_tests {
 
     #[test]
     fn deferred_list_defaults_avoid_oversubscribing_small_or_hybrid_cpus() {
+        use super::{default_translator_threads, resolve_boost_priority, resolve_defer_mode};
+
         assert_eq!(resolve_defer_mode(None, 8), (true, true));
         assert_eq!(resolve_defer_mode(None, 12), (true, true));
         assert_eq!(resolve_defer_mode(None, 16), (true, false));
