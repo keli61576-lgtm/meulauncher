@@ -538,6 +538,17 @@ impl Module {
                     Op::Cast(Cast::Bitcast, x) if depth > 0 => {
                         self.may_be_non_finite(*x, depth - 1)
                     }
+                    Op::Bin(op @ (Bin::And | Bin::Xor), a, b) if depth > 0 => {
+                        let mask = if *op == Bin::And { 0x7fff_ffff } else { 0x8000_0000 };
+                        let other = if self.int_value(*a).is_some_and(|k| k as u32 == mask) {
+                            Some(*b)
+                        } else if self.int_value(*b).is_some_and(|k| k as u32 == mask) {
+                            Some(*a)
+                        } else {
+                            None
+                        };
+                        other.is_some_and(|x| self.may_be_non_finite(x, depth - 1))
+                    }
                     _ => false,
                 }
             }
@@ -1749,5 +1760,43 @@ mod tests {
         m.single_latches();
         let bytes = m.write();
         assert!(bytes.starts_with(b"BC\xC0\xDE"));
+    }
+
+    #[test]
+    fn may_be_non_finite_traces_float_bit_hacks_at_depth_four() {
+        let mut m = Module::default();
+        let f32t = m.float();
+        let i32t = m.int(32);
+        let void = m.void();
+        let fty = m.func_ty(void, vec![]);
+        m.function("main", fty, None, true);
+        let b = m.new_block();
+
+        let one = m.f32(0x3f80_0000);
+        let two = m.f32(0x4000_0000);
+        let zero_i = m.i32(0);
+        let abs_mask = m.i32(0x7fff_ffff);
+        let neg_mask = m.i32(0x8000_0000u32 as i32);
+
+        let rcp = m.bin(b, Bin::SDiv, one, two);
+        let as_int = m.cast(b, Cast::Bitcast, rcp, i32t);
+        let abs_int = m.bin(b, Bin::And, abs_mask, as_int);
+        let cond = m.cmp(b, pred::EQ, abs_int, zero_i);
+        let sel = m.select(b, cond, abs_int, zero_i);
+        let abs_flt = m.cast(b, Cast::Bitcast, sel, f32t);
+
+        assert!(!m.may_be_non_finite(abs_flt, 3));
+        assert!(m.may_be_non_finite(abs_flt, 4));
+
+        let neg_int = m.bin(b, Bin::Xor, as_int, neg_mask);
+        let neg_flt = m.cast(b, Cast::Bitcast, neg_int, f32t);
+        assert!(m.may_be_non_finite(neg_flt, 3));
+
+        // Unrelated mask stops conservative propagation so ordinary bit ops don't bloat shaders.
+        let masked_int = m.bin(b, Bin::And, as_int, m.i32(0x00ff_ffff));
+        let masked_flt = m.cast(b, Cast::Bitcast, masked_int, f32t);
+        assert!(!m.may_be_non_finite(masked_flt, 4));
+
+        m.terminate(b, Term::Ret);
     }
 }

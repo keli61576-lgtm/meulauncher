@@ -43,23 +43,20 @@ fn legacy_product(m: &mut Module, block: usize, a: V, b: V, fast: bool) -> V {
         return product;
     }
     let zero = m.f32(0);
-    // NVIDIA host float fast-path (ported from longroad 630bdb4 / VIctory-RTX 7ef45ba4):
-    // check only the non-constant factor when one factor is a finite non-zero normal constant;
-    // for two dynamic operands fall through to the 2-compare baseline instead of emitting
-    // FAbs + FAbs + FMin + OEQ (which bloats DXIL without helping).
-    if host_float_bits() & 2 != 0 {
-        let nonzero_normal = |x: V| m.float_k(x).is_some_and(|k| k.is_normal());
-        let asked = if nonzero_normal(a) {
-            Some(b)
-        } else if nonzero_normal(b) {
-            Some(a)
-        } else {
-            None
-        };
-        if let Some(asked) = asked {
-            let z = m.cmp(block, pred::OEQ, asked, zero);
-            return m.select(block, z, zero, product);
-        }
+    // Check only the non-constant factor when one factor is a finite non-zero normal constant;
+    // for two dynamic operands (or zero/subnormal/non-finite constants) fall through to the
+    // 2-compare baseline instead of emitting FAbs + FAbs + FMin + OEQ (which bloats DXIL).
+    let nonzero_normal = |x: V| m.float_k(x).is_some_and(|k| k.is_normal());
+    let asked = if nonzero_normal(a) {
+        Some(b)
+    } else if nonzero_normal(b) {
+        Some(a)
+    } else {
+        None
+    };
+    if let Some(asked) = asked {
+        let z = m.cmp(block, pred::OEQ, asked, zero);
+        return m.select(block, z, zero, product);
     }
     let a_zero = m.cmp(block, pred::OEQ, a, zero);
     let b_zero = m.cmp(block, pred::OEQ, b, zero);
@@ -107,6 +104,56 @@ fn legacy_product_fast_path_emits_one_instruction() {
         let infinity = module.f32(f32::INFINITY.to_bits());
         assert_eq!(legacy_product(&mut module, block, zero, infinity, fast), result);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn class_mask_zero_nan_distinction() {
+    // 0x0204 = +-Inf only: neither +-0 (bits 5..=6) nor NaN (bits 0..=1) matches.
+    assert!(!class_mask_distinguishes_zero_and_nan(0x0204));
+    assert!(!class_mask_distinguishes_zero_and_nan(0x0004));
+    assert!(!class_mask_distinguishes_zero_and_nan(0x0200));
+    // All-zero / all-NaN matched together (0b11 each) also never distinguishes 0 from NaN.
+    assert!(!class_mask_distinguishes_zero_and_nan(0x0063));
+    assert!(!class_mask_distinguishes_zero_and_nan(0x03ff));
+
+    // Distinguishes NaN from zero (0x0003 = sNaN|qNaN, 0x0207 = Inf|NaN, 0x0060 = +-0, etc.).
+    assert!(class_mask_distinguishes_zero_and_nan(0x0003));
+    assert!(class_mask_distinguishes_zero_and_nan(0x0207));
+    assert!(class_mask_distinguishes_zero_and_nan(0x0060));
+    assert!(class_mask_distinguishes_zero_and_nan(0x0020));
+    assert!(class_mask_distinguishes_zero_and_nan(0x0001));
+}
+
+/// Returns `true` if a 10-bit `v_cmp_class_*` mask can distinguish `+-0.0` (bits 5..=6)
+/// from `sNaN`/`qNaN` (bits 0..=1). When both bit pairs match (`0b00` or `0b11` each),
+/// legacy `0 * Inf = 0` vs IEEE `0 * Inf = NaN` yields the exact same class bit.
+fn class_mask_distinguishes_zero_and_nan(mask: u32) -> bool {
+    let zero_bits = (mask >> 5) & 0b11;
+    let nan_bits = mask & 0b11;
+    !((zero_bits == 0 && nan_bits == 0) || (zero_bits == 0b11 && nan_bits == 0b11))
+}
+
+fn inst_class_distinguishes_zero_and_nan(inst: &Inst) -> bool {
+    if !matches!(
+        inst.name(),
+        "v_cmp_class_f32" | "v_cmp_class_f16" | "v_cmpx_class_f32" | "v_cmpx_class_f16"
+    ) {
+        return false;
+    }
+    let Fields::Valu(v) = &inst.fields else {
+        return true;
+    };
+    if v.abs >> 1 & 1 != 0 || v.neg >> 1 & 1 != 0 {
+        return true;
+    }
+    let mask = match v.src.get(1) {
+        Some(Operand::Literal(x)) => *x,
+        Some(Operand::Const(c @ 128..=192)) => u32::from(*c - 128),
+        Some(Operand::Const(c @ 193..=208)) => (-(i32::from(*c) - 192)) as u32,
+        _ => return true,
+    };
+    class_mask_distinguishes_zero_and_nan(mask & 0x3ff)
 }
 
 /// The ten class bits are sNaN, qNaN, -inf, -normal, -subnormal, -0,
@@ -3616,12 +3663,7 @@ impl<'a> Lower<'a> {
         {
             alike = super::alike::find(p, x.st, &x.res.waterfall.reads);
         }
-        let has_class_check = insts().any(|i| {
-            matches!(
-                i.name(),
-                "v_cmp_class_f32" | "v_cmp_class_f16" | "v_cmpx_class_f32" | "v_cmpx_class_f16"
-            )
-        });
+        let has_class_check = insts().any(inst_class_distinguishes_zero_and_nan);
         Lower {
             s,
             x,
@@ -6184,8 +6226,8 @@ impl<'a> Lower<'a> {
         }
         let fast = super::shader_opt() & super::FAST_MUL_LEGACY != 0
             && !self.has_class_check
-            && !self.s.m.may_be_non_finite(a, 3)
-            && !self.s.m.may_be_non_finite(b, 3);
+            && !self.s.m.may_be_non_finite(a, 4)
+            && !self.s.m.may_be_non_finite(b, 4);
         legacy_product(&mut self.s.m, c, a, b, fast)
     }
 
