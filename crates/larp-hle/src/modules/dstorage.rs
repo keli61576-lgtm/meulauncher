@@ -1135,7 +1135,13 @@ extern "system" fn submit(this: QueueRef) {
     let pending = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len());
     tracing::trace!(commands = pending, "dstorage: submit");
     lanes.submit(id);
-    scheduler.work.notify_all();
+    drop(lanes);
+    // At most one read each can start: a worker per submitted command, not
+    // the whole pool to contend for the lock and go back to sleep (a worker
+    // that is running takes the next read itself when it finishes).
+    for _ in 0..pending.clamp(1, 64) {
+        scheduler.work.notify_one();
+    }
 }
 
 /// Ends the queue whatever its reference count: what was not started never

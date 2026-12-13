@@ -2415,13 +2415,13 @@ impl Landing {
 /// A loaded handle's upload memory, kept until its upload is on the queue.
 struct Unsent {
     /// Keeps the memory mapped.
-    _buffer: ID3D12Resource,
+    buffer: ID3D12Resource,
     /// The mapping's start: the footprints' offsets are from there.
     base: *const u8,
     copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
 }
-// SAFETY: the mapping of a live upload buffer the card only reads; it is
-// read under the handles' lock.
+// SAFETY: the mapping of a live upload buffer the card only reads, written
+// once (the detiling) before it is noted here; a reader keeps the buffer.
 unsafe impl Send for Unsent {}
 
 thread_local! {
@@ -2656,7 +2656,7 @@ fn loaded_detile(texture: usize, shape: &Arc<Shape>, hosted: &Arc<Hosted>, bytes
     }
     let unsent = if let Some(Op::Upload { buffer, copies, .. }) = &d.upload {
         made_ahead(hosted);
-        Some(Unsent { _buffer: buffer.clone(), base: d.base, copies: copies.clone() })
+        Some(Unsent { buffer: buffer.clone(), base: d.base, copies: copies.clone() })
     } else {
         None
     };
@@ -2907,7 +2907,8 @@ pub(crate) fn sent(handle: u64) {
 pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
     let _zone = larp_tracy::zone!("mips: a loaded level's image");
     enum Got {
-        Image(CpuImage),
+        /// Upload memory (kept mapped by its buffer) and where each piece lies there.
+        Upload(ID3D12Resource, usize, Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>, Plan),
         Card(Arc<Hosted>, Plan),
         Wait(Arc<Landing>),
     }
@@ -2954,11 +2955,9 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
                     };
                     at.push((sub, f));
                 }
-                // SAFETY: the upload memory's mapping holds each footprint
-                // (the buffer is kept under the lock held here).
-                let bytes = unsafe { tight(u.base, &at, plan.rows, plan.row_bytes) };
-                add(IMAGES_UPLOAD, 1);
-                Some(Got::Image(plan.image(bytes)))
+                // Read with the lock let go: megabytes of rows held every
+                // other thread's mip call (a hitch of its own).
+                Some(Got::Upload(u.buffer.clone(), u.base as usize, at, plan))
             }
             None if l.sent => Some(Got::Card(hosted, plan)),
             None => {
@@ -2969,7 +2968,15 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
     });
     let (hosted, plan) = loop {
         match look()? {
-            Got::Image(image) => return Some(image),
+            Got::Upload(buffer, base, at, plan) => {
+                // SAFETY: the upload memory's mapping holds each footprint, and
+                // `buffer` keeps it mapped through the read; the detiling wrote
+                // it before it was noted, and nothing writes it after.
+                let bytes = unsafe { tight(base as *const u8, &at, plan.rows, plan.row_bytes) };
+                drop(buffer);
+                add(IMAGES_UPLOAD, 1);
+                return Some(plan.image(bytes));
+            }
             Got::Card(hosted, plan) => break (hosted, plan),
             Got::Wait(landing) => {
                 let began = std::time::Instant::now();

@@ -520,6 +520,10 @@ struct Views {
     shapes: usize,
     /// Table entries that have no resource to release them, oldest first.
     ownerless: std::collections::VecDeque<(u32, u32)>,
+    /// Entries of [`Views::ownerless`] the title asked for again since they
+    /// were last at its front: the next time they reach it they go to its
+    /// back instead of being freed (a view still in use is not the oldest).
+    asked_again: std::collections::BTreeSet<u32>,
 }
 
 /// Bound constant and placed views that do not fit in a compact record.
@@ -534,6 +538,7 @@ static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
     free: Vec::new(),
     shapes: 0,
     ownerless: std::collections::VecDeque::new(),
+    asked_again: std::collections::BTreeSet::new(),
 });
 const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
@@ -873,8 +878,17 @@ impl Views {
     }
 
     fn entry_kept(&mut self, view: View, cap: usize) -> [u32; 2] {
+        let ownerless = matches!(view, View::Constant(..) | View::Placed(..));
         let i = match self.index.get(&view) {
-            Some(&i) => i,
+            Some(&i) => {
+                if ownerless && cap != 0 {
+                    // Asked for again: kept past its turn once (driving back into a
+                    // place seen long ago, its views are asked for again; freed,
+                    // they read as no view).
+                    self.asked_again.insert(i);
+                }
+                i
+            }
             None => {
                 let i = match self.free.pop() {
                     Some(i) => {
@@ -889,13 +903,18 @@ impl Views {
                 for r in view.resources().into_iter().filter(|&r| r != 0) {
                     self.by_resource.entry(r).or_default().push(i);
                 }
-                let ownerless = matches!(view, View::Constant(..) | View::Placed(..));
                 self.index.insert(view, i);
                 if ownerless {
                     self.ownerless.push_back((i, self.list[i as usize].1));
-                    if self.ownerless.len() > cap
-                        && let Some((old, generation)) = self.ownerless.pop_front()
-                    {
+                    // Each entry goes back at most once a turn (its mark is taken),
+                    // so this ends within one pass over the entries.
+                    while cap != 0 && self.ownerless.len() > cap {
+                        let (old, generation) = self.ownerless.pop_front().expect("longer than cap");
+                        let live = self.list.get(old as usize).is_some_and(|e| e.1 == generation);
+                        if self.asked_again.remove(&old) && live {
+                            self.ownerless.push_back((old, generation));
+                            continue;
+                        }
                         self.free_ownerless(old, generation);
                     }
                 }
@@ -1985,18 +2004,45 @@ mod placed_view_tests {
             free: Default::default(),
             shapes: 0,
             ownerless: Default::default(),
+            asked_again: Default::default(),
         };
         let a = View::Constant(16, 16);
         let b = View::Constant(32, 16);
         let c = View::Constant(48, 16);
         let first = views.entry_kept(a.clone(), 1);
-        assert_eq!(views.entry_kept(a.clone(), 1), first);
         views.entry_kept(b.clone(), 1);
-        let third = views.entry_kept(c, 1);
+        let third = views.entry_kept(c.clone(), 1);
+        assert_eq!(views.entry_kept(c, 1), third);
         assert_eq!(views.list.len(), 2);
         assert_eq!(views.index.len(), 1);
         assert!(!views.index.contains_key(&a) && !views.index.contains_key(&b));
         assert_eq!(first[0], third[0]);
         assert_ne!(first[1], third[1]);
+    }
+
+    #[test]
+    fn an_ownerless_view_asked_for_again_outlives_its_turn_once() {
+        let mut v = Views {
+            list: Default::default(),
+            index: Default::default(),
+            by_resource: Default::default(),
+            free: Default::default(),
+            shapes: 0,
+            ownerless: Default::default(),
+            asked_again: Default::default(),
+        };
+        let view = |n: u64| View::Constant(n << 8, 256);
+        let kept = |v: &Views, n: u64| v.index.contains_key(&view(n));
+        v.entry_kept(view(1), 2);
+        v.entry_kept(view(2), 2);
+        // 1 asked for again: when 3 comes, 2 goes in its place.
+        v.entry_kept(view(1), 2);
+        v.entry_kept(view(3), 2);
+        assert!(kept(&v, 1) && !kept(&v, 2) && kept(&v, 3));
+        // It went behind 3; not asked again since, it goes at its next turn.
+        v.entry_kept(view(4), 2);
+        assert!(kept(&v, 1) && !kept(&v, 3) && kept(&v, 4));
+        v.entry_kept(view(5), 2);
+        assert!(!kept(&v, 1) && kept(&v, 4) && kept(&v, 5));
     }
 }

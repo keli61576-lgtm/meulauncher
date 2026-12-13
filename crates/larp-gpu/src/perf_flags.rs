@@ -23,6 +23,23 @@ fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
         .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off"))
 }
 
+/// The title's threads that record command lists run at least at the
+/// priority of its highest job threads (`LARP_RECORD_PRIORITY`, on by
+/// default, `0` turns it off; `crate::list` `raise_recording_thread`). On the console the
+/// title keeps them on cores of their own; here they share the host's
+/// cores with the job threads, which the title runs a step higher and
+/// which then take the processor from them while a frame's recording
+/// waits. Never lowers a priority.
+#[inline]
+pub(crate) fn record_priority() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_RECORD_PRIORITY",
+        "the title's recording threads run as high as its job threads",
+    )
+}
+
 /// Texture events' upload arenas (`crate::texevents`): one thread makes the
 /// next arena while the others wait for it, arenas made and not needed are
 /// kept as spares, and the next is made in the background while the current
