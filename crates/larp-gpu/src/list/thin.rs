@@ -67,18 +67,27 @@ fn chunk() -> usize {
 /// more share the last.
 const MOST_THREADS: usize = 32;
 
-/// Whether list calls are only written down (`LARP_DEFER_LISTS=1`, with a
+/// Resolves `(enabled, auto)` for deferred list translation from `LARP_DEFER_LISTS`
+/// and the host's effective title/frame thread count.
+/// On `<= 12T` frame pools (e.g. 4P+4E hybrid or 6C/12T), defaults to `auto` so
+/// [`adapt`] benchmarks deferred vs direct translation live instead of blindly
+/// oversubscribing P-cores; larger CPUs (>12T) keep always-on deferral.
+fn resolve_defer_mode(asked: Option<&str>, effective_threads: usize) -> (bool, bool) {
+    match asked {
+        Some("0" | "off" | "false" | "no") => (false, false),
+        Some("auto") => (true, true),
+        Some("1" | "on" | "true" | "yes") => (true, false),
+        _ => (true, effective_threads <= 12),
+    }
+}
+
+/// Whether list calls are only written down (`LARP_DEFER_LISTS=1` / `auto`, with a
 /// host device).
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let asked = std::env::var("LARP_DEFER_LISTS").ok().map(|v| v.trim().to_ascii_lowercase());
-        let auto = asked.as_deref() == Some("auto");
-        // Default ON in VODKA (benchmarked +6.8% city FPS, 100% GPU util); opt out via `LARP_DEFER_LISTS=0`/`off`.
-        let enabled = match asked.as_deref() {
-            Some("0" | "off" | "false" | "no") => false,
-            _ => true,
-        };
+        let (enabled, auto) = resolve_defer_mode(asked.as_deref(), crate::host::effective_frame_threads());
         if !enabled {
             return false;
         }
@@ -668,6 +677,21 @@ thread_local! {
     static TRANSLATOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+fn default_translator_threads(effective_threads: usize) -> usize {
+    // Size translators to half the effective title/frame thread pool
+    // (4 on 4P+4E 8T P-core pool, 6 on 6C/12T, 8 on 16T+) so translators
+    // do not oversubscribe P-cores alongside the title's own render workers.
+    (effective_threads / 2).clamp(2, 8)
+}
+
+fn resolve_boost_priority(asked: Option<&str>, effective_threads: usize) -> bool {
+    match asked.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "normal" | "off" | "false" | "no") => false,
+        Some("1" | "above_normal" | "high" | "on" | "true" | "yes") => true,
+        _ => effective_threads > 12,
+    }
+}
+
 fn threads() -> usize {
     if let Ok(raw) = std::env::var("LARP_THIN_THREADS")
         && let Ok(n) = raw.trim().parse::<usize>()
@@ -675,21 +699,13 @@ fn threads() -> usize {
     {
         return n.min(MOST_THREADS);
     }
-    let cpus = std::thread::available_parallelism().map_or(8, |n| n.get());
-    // Empirical 6C/12T A/B benchmark (Ryzen 6C/12T city pure-CPU): 6 translators
-    // hit 43.00 median FPS (23.30 ms, cpu_med 6.00 ms) vs 40.80 FPS with 10
-    // (+2.20 FPS / +5.4%) because 10 translators oversubscribe 6 physical cores
-    // alongside the Xbox title threads. Half logical cores (6 on 12T, 8 on 16T+)
-    // keeps both title and translator threads off each other's cores.
-    (cpus / 2).clamp(2, 8)
+    default_translator_threads(crate::host::effective_frame_threads())
 }
 
 fn start() {
     let n = threads();
-    let boost_prio = !matches!(
-        std::env::var("LARP_THIN_PRIORITY").ok().as_deref().map(str::trim),
-        Some("0" | "normal" | "off" | "NORMAL" | "OFF")
-    );
+    let effective = crate::host::effective_frame_threads();
+    let boost_prio = resolve_boost_priority(std::env::var("LARP_THIN_PRIORITY").ok().as_deref(), effective);
     let fast_cores = matches!(
         std::env::var("LARP_THIN_CORES").ok().as_deref().map(str::trim),
         Some("1" | "fast" | "pcores" | "FAST" | "PCORES")
@@ -729,6 +745,8 @@ fn start() {
         }
     }
     tracing::info!(
+        mode = if AUTO.get().copied().unwrap_or(false) { "auto" } else { "on" },
+        effective_threads = effective,
         threads = n,
         priority = if boost_prio { "above_normal" } else { "normal" },
         cores = if fast_cores { "fast" } else { "all" },
@@ -1896,5 +1914,25 @@ mod upload_tests {
         // Leaving/dropping the recording must release the pinned ref and free `Dummy`.
         list.thin.leave();
         assert!(dropped.load(Ordering::SeqCst), "pinned COM object must be released when recording ends");
+    }
+
+    #[test]
+    fn deferred_list_defaults_avoid_oversubscribing_small_or_hybrid_cpus() {
+        assert_eq!(resolve_defer_mode(None, 8), (true, true));
+        assert_eq!(resolve_defer_mode(None, 12), (true, true));
+        assert_eq!(resolve_defer_mode(None, 16), (true, false));
+        assert_eq!(resolve_defer_mode(Some("1"), 8), (true, false));
+        assert_eq!(resolve_defer_mode(Some("0"), 16), (false, false));
+        assert_eq!(resolve_defer_mode(Some("auto"), 16), (true, true));
+
+        assert_eq!(default_translator_threads(8), 4);
+        assert_eq!(default_translator_threads(12), 6);
+        assert_eq!(default_translator_threads(16), 8);
+
+        assert!(!resolve_boost_priority(None, 8));
+        assert!(!resolve_boost_priority(None, 12));
+        assert!(resolve_boost_priority(None, 16));
+        assert!(resolve_boost_priority(Some("1"), 8));
+        assert!(!resolve_boost_priority(Some("0"), 16));
     }
 }
