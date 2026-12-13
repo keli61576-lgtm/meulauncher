@@ -222,6 +222,7 @@ if ($SkipBuild) {
     $rustFlagArgs.Add('-C')
     $rustFlagArgs.Add('target-cpu=x86-64-v3')
     $defaultProfdata = Join-Path $repo 'pgo\apex-core.profdata'
+    $usingPgo = $false
     if ($PgoGenerate) {
         Write-Host 'PGO: building instrumented apex-core (-C profile-generate)'
         $rustFlagArgs.Add('-C')
@@ -235,6 +236,7 @@ if ($SkipBuild) {
         $rustFlagArgs.Add("profile-use=$resolvedPgo")
         $rustFlagArgs.Add('-C')
         $rustFlagArgs.Add('llvm-args=-pgo-warn-missing-function')
+        $usingPgo = $true
     } elseif (Test-Path -LiteralPath $defaultProfdata -PathType Leaf) {
         $resolvedPgo = (Resolve-Path -LiteralPath $defaultProfdata).Path
         Write-Host "PGO: auto-optimizing apex-core with $resolvedPgo"
@@ -242,15 +244,18 @@ if ($SkipBuild) {
         $rustFlagArgs.Add("profile-use=$resolvedPgo")
         $rustFlagArgs.Add('-C')
         $rustFlagArgs.Add('llvm-args=-pgo-warn-missing-function')
+        $usingPgo = $true
     }
+    $ltoMode = if ($usingPgo) { 'thin' } else { 'fat' }
+    $codegenUnits = if ($usingPgo) { '4' } else { '1' }
     $encodedRustFlags = ($rustFlagArgs -join ([char]0x1f))
     Invoke-Build $repo @{
         DXC = $dxc
         RUSTFLAGS = $null
         CARGO_ENCODED_RUSTFLAGS = $encodedRustFlags
         CARGO_TARGET_DIR = $TargetDir
-        CARGO_PROFILE_RELEASE_LTO = 'fat'
-        CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '1'
+        CARGO_PROFILE_RELEASE_LTO = $ltoMode
+        CARGO_PROFILE_RELEASE_CODEGEN_UNITS = $codegenUnits
         VODKA_BUILD_ID = $buildId
     } { cargo build --release --locked -p larp --target $targetTriple }
 
