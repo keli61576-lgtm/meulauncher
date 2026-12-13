@@ -1793,7 +1793,8 @@ mod tests {
         assert!(m.may_be_non_finite(neg_flt, 3));
 
         // Unrelated mask stops conservative propagation so ordinary bit ops don't bloat shaders.
-        let masked_int = m.bin(b, Bin::And, as_int, m.i32(0x00ff_ffff));
+        let other_mask = m.i32(0x00ff_ffff);
+        let masked_int = m.bin(b, Bin::And, as_int, other_mask);
         let masked_flt = m.cast(b, Cast::Bitcast, masked_int, f32t);
         assert!(!m.may_be_non_finite(masked_flt, 4));
 
