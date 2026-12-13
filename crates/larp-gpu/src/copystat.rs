@@ -691,6 +691,7 @@ fn log_memory() {
     static WALKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if LINES.fetch_add(1, Relaxed) % 6 == 5 && !WALKING.swap(true, Relaxed) {
         let walk = std::thread::Builder::new().name("larp-memory-map".into()).spawn(|| {
+            crate::host::background_thread(true);
             log_memory_map();
             WALKING.store(false, Relaxed);
         });

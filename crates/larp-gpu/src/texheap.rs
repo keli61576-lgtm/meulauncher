@@ -75,6 +75,8 @@ unsafe extern "C" {
 /// `larp_d3d12ma_create`'s flags (`d3d12ma/shim.cpp`).
 const INFO_CACHE: u32 = 1;
 const NARROW_SEARCH: u32 = 2;
+const RESIDENCY_HIGH_RT: u32 = 4;
+const RESIDENCY_LOW_STREAMED: u32 = 8;
 
 /// Whether the device's answers for a description are kept, and a
 /// texture's bytes taken from its placing.
@@ -89,14 +91,19 @@ fn narrow_search() -> bool {
     crate::perf_flags::env_bool(&ON, "LARP_TEXHEAP_FAST_SEARCH", "placed textures' heap search narrowed")
 }
 
-fn allocator_flags() -> u32 {
-    u32::from(info_cache()) * INFO_CACHE | u32::from(narrow_search()) * NARROW_SEARCH
+fn allocator_flags(tight: bool) -> u32 {
+    let tiers = crate::cardmem::residency_tiers();
+    u32::from(info_cache()) * INFO_CACHE
+        | u32::from(narrow_search()) * NARROW_SEARCH
+        | u32::from(tiers) * RESIDENCY_HIGH_RT
+        | u32::from(tiers && tight) * RESIDENCY_LOW_STREAMED
 }
 
 // Larger blocks amortize driver heap creation across bursts of streaming.
 // The two busiest non-target pools each use half of this size. Keep small
 // blocks for constrained cards and respect the launcher's VRAM limit.
 const BLOCK: u64 = 64 << 20;
+const BLOCK_FOUR_GB: u64 = 16 << 20;
 const BLOCK_COMPACT: u64 = 32 << 20;
 const BLOCK_STREAMING: u64 = 128 << 20;
 
@@ -111,6 +118,7 @@ fn select_block_size(override_mb: Option<&str>, figures: Option<crate::cardmem::
         Some(f) if f.budget >= 6 << 30 && f.target().saturating_sub(f.used) >= 4 << 30 => {
             BLOCK_STREAMING
         }
+        Some(f) if f.budget < crate::cardmem::FOUR_GB_UNDER => BLOCK_FOUR_GB,
         Some(_) => BLOCK_COMPACT,
         None => BLOCK,
     }
@@ -143,7 +151,10 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
     // Query budget before entering `OnceLock::get_or_init` to avoid any re-entrancy
     // through `cardmem::look() -> texheap::bytes()`.
     let override_mb = std::env::var("LARP_TEX_BLOCK_MB").ok();
-    let block = select_block_size(override_mb.as_deref(), crate::cardmem::figures());
+    let figures = crate::cardmem::figures();
+    let block = select_block_size(override_mb.as_deref(), figures);
+    let tight = crate::cardmem::tight_budget();
+    let flags = allocator_flags(tight);
     ALLOCATOR
         .get_or_init(|| {
             // SAFETY: plain queries and object creation; the allocator
@@ -153,7 +164,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
                     let mut allocator = std::ptr::null_mut();
-                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, allocator_flags(), &mut allocator).ok()?;
+                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, flags, &mut allocator).ok()?;
                     Ok(Allocator { raw: allocator, block })
                 })()
             };
@@ -456,7 +467,7 @@ mod tests {
             }
             let device = device.expect("device");
             let mut heaps = std::ptr::null_mut();
-            larp_d3d12ma_create(device.as_raw(), adapter.as_raw(), BLOCK_COMPACT, allocator_flags(), &mut heaps).ok().expect("allocator");
+            larp_d3d12ma_create(device.as_raw(), adapter.as_raw(), BLOCK_COMPACT, allocator_flags(true), &mut heaps).ok().expect("allocator");
             let desc = D3D12_RESOURCE_DESC {
                 Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
                 Width: 64,
@@ -509,6 +520,7 @@ mod tests {
         let small = card(5 << 30, 0);
         let roomy = card(7 << 30, 1 << 30);
         assert_eq!(select_block_size(None, None), BLOCK);
+        assert_eq!(select_block_size(None, card(3400 << 20, 0)), BLOCK_FOUR_GB);
         assert_eq!(select_block_size(None, small), BLOCK_COMPACT);
         assert_eq!(select_block_size(None, roomy), BLOCK_STREAMING);
         assert_eq!(select_block_size(None, card(7 << 30, 3 << 30)), BLOCK_COMPACT);

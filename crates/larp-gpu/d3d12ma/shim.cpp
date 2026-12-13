@@ -79,6 +79,8 @@ extern std::atomic<bool> g_LarpTlsfNarrowSearch;
 // `larp_d3d12ma_create`'s flags.
 static const UINT32 LARP_D3D12MA_INFO_CACHE = 1;
 static const UINT32 LARP_D3D12MA_NARROW_SEARCH = 2;
+static const UINT32 LARP_D3D12MA_RESIDENCY_HIGH_RT = 4;
+static const UINT32 LARP_D3D12MA_RESIDENCY_LOW_STREAMED = 8;
 
 // A description as a key: every field, no padding.
 struct InfoKey {
@@ -256,6 +258,13 @@ static HRESULT create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block,
         pool.HeapProperties.Type = D3D12_HEAP_TYPE_DEFAULT;
         pool.HeapFlags = holds(i == 1) | D3D12MA_RECOMMENDED_HEAP_FLAGS;
         pool.BlockSize = made->sizes[i];
+#ifdef __ID3D12Device1_INTERFACE_DEFINED__
+        if (i == 1 && (flags & LARP_D3D12MA_RESIDENCY_HIGH_RT)) {
+            pool.ResidencyPriority = D3D12_RESIDENCY_PRIORITY_HIGH;
+        } else if (i != 1 && (flags & LARP_D3D12MA_RESIDENCY_LOW_STREAMED)) {
+            pool.ResidencyPriority = D3D12_RESIDENCY_PRIORITY_LOW;
+        }
+#endif
         hr = made->allocator->CreatePool(&pool, &made->pools[i]);
     }
     if (FAILED(hr)) {

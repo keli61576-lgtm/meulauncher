@@ -42,6 +42,11 @@ const LARGEST: u64 = 1 << 20;
 const ALIGN: u64 = 1 << 16;
 /// What the heaps kept may hold past twice the copies alive.
 const SLACK: u64 = 64 << 20;
+const SLACK_TIGHT: u64 = 16 << 20;
+
+fn slack_for(tight: bool) -> u64 {
+    if tight { SLACK_TIGHT } else { SLACK }
+}
 
 /// The bytes of copies placed and alive, and of the heaps that hold them
 /// (with the one placed in now).
@@ -92,12 +97,17 @@ fn fit(next: u64, size: u64) -> Option<(u64, u64)> {
 
 /// Whether one more heap may be made for a copy of `size` bytes, with
 /// `live` bytes of copies alive and `kept` bytes of heaps kept.
+#[cfg_attr(not(test), allow(dead_code))]
 fn may_grow(live: u64, kept: u64, size: u64) -> bool {
+    may_grow_with(live, kept, size, SLACK)
+}
+
+fn may_grow_with(live: u64, kept: u64, size: u64, slack: u64) -> bool {
     kept.saturating_add(HEAP)
         <= live
             .saturating_add(size)
             .saturating_mul(2)
-            .saturating_add(SLACK)
+            .saturating_add(slack)
 }
 
 /// The heap placed in now, and its next free offset.
@@ -118,7 +128,17 @@ impl<H: Clone> Slabs<H> {
     /// A heap and an offset in it, never placed before, for a buffer of
     /// `size` bytes, made by `make` if the last does not hold it; `None`
     /// for a copy to commit on its own.
+    #[cfg_attr(not(test), allow(dead_code))]
     fn place(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Option<(H, u64, Placed)> {
+        self.place_with_slack(size, SLACK, make)
+    }
+
+    fn place_with_slack(
+        &mut self,
+        size: u64,
+        slack: u64,
+        make: impl FnOnce() -> Option<H>,
+    ) -> Option<(H, u64, Placed)> {
         if size == 0 || size > LARGEST {
             return None;
         }
@@ -137,7 +157,7 @@ impl<H: Clone> Slabs<H> {
         }
         // The last heap is let go here: the copies in it hold it.
         self.now = None;
-        if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes) {
+        if !may_grow_with(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes, slack) {
             return None;
         }
         let heap = make()?;
@@ -167,10 +187,11 @@ static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
 /// `size` bytes, and the place to keep with the copy; `None` for a copy to
 /// commit on its own.
 pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
+    let slack = slack_for(crate::cardmem::tight_budget());
     SLABS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .place(size, make)
+        .place_with_slack(size, slack, make)
 }
 
 fn make() -> Option<ID3D12Heap> {
@@ -196,6 +217,11 @@ fn make() -> Option<ID3D12Heap> {
     };
     crate::hostmem::heap(crate::hostmem::Pool::Copies, &heap);
     crate::host::name(&heap, || "host copies of memory the GPU owns".to_owned());
+    crate::cardmem::set_residency_priority(
+        &host.device,
+        &heap,
+        windows::Win32::Graphics::Direct3D12::D3D12_RESIDENCY_PRIORITY_HIGH,
+    );
     tracing::debug!(
         live_mb = COUNTS.live.load(Relaxed) >> 20,
         kept_mb = (COUNTS.kept.load(Relaxed) + HEAP) >> 20,
@@ -313,6 +339,15 @@ mod tests {
     fn staggered_lifetimes_stay_within_the_bound() {
         let (placed, committed, _, _) = churn(|n| Some(n.wrapping_mul(2_654_435_761) % 100_000));
         assert_eq!(placed + committed, 200_000);
+    }
+
+    #[test]
+    fn tight_budget_uses_smaller_slab_slack() {
+        assert_eq!(slack_for(false), SLACK);
+        assert_eq!(slack_for(true), SLACK_TIGHT);
+        assert!(may_grow_with(0, 0, LARGEST, SLACK_TIGHT));
+        assert!(!may_grow_with(0, SLACK_TIGHT, LARGEST, SLACK_TIGHT));
+        assert!(may_grow_with(0, SLACK_TIGHT, LARGEST, SLACK));
     }
 
     /// One copy in seven kept for good pins every heap: past the bound the

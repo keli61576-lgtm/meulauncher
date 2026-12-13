@@ -164,6 +164,8 @@ const KINDS: usize = 5;
 /// frame makes come and go a few megabytes at a time: half the size lets a
 /// heap empty sooner, and the spare kept empty is half as large.
 /// (LarpCity PR #5691.)
+const TINY_CARD_HEAP: u64 = 32 << 20;
+const TINY_CARD: u64 = 5 << 30;
 const SMALL_CARD_HEAP: u64 = 64 << 20;
 const SMALL_CARD: u64 = 10 << 30;
 
@@ -171,7 +173,13 @@ const SMALL_CARD: u64 = 10 << 30;
 /// unknown).
 /// (LarpCity PR #5691.)
 fn heap_size_for(dedicated: u64) -> u64 {
-    if dedicated != 0 && dedicated < SMALL_CARD { SMALL_CARD_HEAP } else { HEAP }
+    if dedicated != 0 && dedicated < TINY_CARD {
+        TINY_CARD_HEAP
+    } else if dedicated != 0 && dedicated < SMALL_CARD {
+        SMALL_CARD_HEAP
+    } else {
+        HEAP
+    }
 }
 
 /// The heaps' size for the run, by the adapter's memory at the first heap.
@@ -290,6 +298,7 @@ fn request_growth(device: &ID3D12Device) {
         let (tx, rx) = mpsc::sync_channel(1);
         let device = device.clone();
         let work = move || {
+            crate::host::background_thread(true);
             while rx.recv().is_ok() {
                 let _growth = GROWTH[Kind::Upload as usize].lock().unwrap_or_else(|e| e.into_inner());
                 let needed = needs_room(&pools()[Kind::Upload as usize]);
@@ -354,7 +363,10 @@ fn retire_uploads(heaps: Vec<Heap>) {
     let worker = REAPER.get_or_init(|| {
         let (tx, rx) = mpsc::sync_channel(1);
         std::thread::Builder::new().name("larp-upload-release".into())
-            .spawn(move || rx.into_iter().for_each(release_all)).ok().map(|_| tx)
+            .spawn(move || {
+                crate::host::background_thread(true);
+                rx.into_iter().for_each(release_all);
+            }).ok().map(|_| tx)
     });
     match worker {
         Some(tx) => match tx.try_send(heaps) {
@@ -435,7 +447,7 @@ fn take_aligned(device: &ID3D12Device, kind: Kind, len: u64, align: u64) -> Opti
     }
     let made = grow(device, kind, len)?;
     drop(growth);
-    if one && kind == Kind::Upload && len >= MOST / 2 && heap_size_of(kind) - len < 2 * MOST {
+    if one && kind == Kind::Upload && len >= MOST / 2 && heap_size_of(kind).saturating_sub(len) < 2 * MOST {
         request_growth(device);
     }
     Some(made)
@@ -485,6 +497,13 @@ fn grow(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     crate::made::at("heap of placed buffers", size);
     crate::hostmem::heap_of_pieces(kind.place(), size);
     crate::host::name(&heap, || "a heap of placed buffers".into());
+    if kind == Kind::CardTilesFixed {
+        crate::cardmem::set_residency_priority(
+            device,
+            &heap,
+            windows::Win32::Graphics::Direct3D12::D3D12_RESIDENCY_PRIORITY_HIGH,
+        );
+    }
     let mut free = BTreeMap::new();
     if size > len {
         free.insert(len, size - len);
@@ -624,8 +643,8 @@ mod tests {
         assert_eq!(Kind::CardTilesFixed as usize, KINDS - 1);
         assert_eq!(heap_size_of(Kind::CardTilesFixed), FIXED_TILE_HEAP);
         assert_eq!(heap_size_of(Kind::Card), heap_size());
-        // (LarpCity PR #5691: HEAP on a large card, SMALL_CARD_HEAP under 10 GiB.)
-        assert!(heap_size() == HEAP || heap_size() == SMALL_CARD_HEAP);
+        // (LarpCity PR #5691: HEAP on a large card, SMALL_CARD_HEAP under 10 GiB, TINY_CARD_HEAP under 5 GiB.)
+        assert!(heap_size() == HEAP || heap_size() == SMALL_CARD_HEAP || heap_size() == TINY_CARD_HEAP);
         // The fixed chunks (a structure's 64 KiB tile, the positions' pool's 1 MiB) fit,
         // several of the largest to a heap.
         assert!(FIXED_TILE_HEAP < HEAP && FIXED_TILE_HEAP.is_multiple_of(STEP));
@@ -644,10 +663,13 @@ mod tests {
     #[test]
     fn small_cards_get_smaller_buffer_heaps_that_still_hold_the_largest_buffer() {
         // (LarpCity PR #5691.)
+        assert_eq!(heap_size_for(4 << 30), TINY_CARD_HEAP);
         assert_eq!(heap_size_for(6 << 30), SMALL_CARD_HEAP);
         assert_eq!(heap_size_for(12 << 30), HEAP);
         assert_eq!(heap_size_for(0), HEAP);
+        assert!(TINY_CARD_HEAP >= MOST);
         assert!(SMALL_CARD_HEAP >= 2 * MOST);
+        assert_eq!(TINY_CARD_HEAP % STEP, 0);
         assert_eq!(SMALL_CARD_HEAP % STEP, 0);
     }
 

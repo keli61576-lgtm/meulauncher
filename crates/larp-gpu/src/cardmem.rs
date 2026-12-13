@@ -530,6 +530,53 @@ fn parse_bool_env(raw: Option<&str>) -> bool {
     v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
 }
 
+fn parse_default_on_env(raw: Option<&str>) -> bool {
+    let Some(v) = raw else {
+        return true;
+    };
+    let v = v.trim();
+    !(v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false"))
+}
+
+/// Whether the layer assigns WDDM residency priority tiers across its heaps
+/// (HIGH for RT/DS targets, RayTracing, FedHeap, and GPU-owned UAV slabs;
+/// LOW for streamed non-RT texture pools on <10 GiB GPUs).
+/// `LARP_RESIDENCY_TIERS=0` disables.
+pub(crate) fn residency_tiers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_default_on_env(std::env::var("LARP_RESIDENCY_TIERS").ok().as_deref());
+        tracing::info!(
+            active = on,
+            "card memory: WDDM 3-tier residency priorities (LARP_RESIDENCY_TIERS)"
+        );
+        on
+    })
+}
+
+/// Sets a D3D12 residency priority hint on a heap or committed resource
+/// (never call on a placed resource; D3D12 forbids SetResidencyPriority on
+/// placed resources). Ignores unsupported/WARP failures gracefully.
+pub(crate) fn set_residency_priority<T: windows::core::Interface>(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    object: &T,
+    priority: windows::Win32::Graphics::Direct3D12::D3D12_RESIDENCY_PRIORITY,
+) {
+    use windows::Win32::Graphics::Direct3D12::{ID3D12Device1, ID3D12Pageable};
+    use windows::core::Interface;
+    if !residency_tiers() {
+        return;
+    }
+    if let Ok(dev1) = device.cast::<ID3D12Device1>()
+        && let Ok(pageable) = object.cast::<ID3D12Pageable>()
+    {
+        let objects = [Some(pageable)];
+        let priorities = [priority];
+        // SAFETY: single valid heap/committed pageable and matching priority pointer.
+        let _ = unsafe { dev1.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) };
+    }
+}
+
 /// When `LARP_PLACEABLE_ON_PC=1`, keep `Class::Placeable` title-memory
 /// copies in PC system memory so 4 GB cards preserve card VRAM for
 /// textures, geometry, and hardware RT structures.
@@ -582,7 +629,7 @@ const UPSCALER_ROOM: u64 = 512 << 20;
 /// Threshold below which a 4 GB card caps early `Class::Placeable` GPU
 /// copies at 50% of its DXGI budget so active textures and geometry keep
 /// fast VRAM.
-const FOUR_GB_UNDER: u64 = 45 * (1 << 30) / 10;
+pub(crate) const FOUR_GB_UNDER: u64 = 45 * (1 << 30) / 10;
 
 /// The use the copies placed on the card may bring the card's to: four
 /// fifths of the budget (or half on 4 GB cards under [`FOUR_GB_UNDER`]), less
@@ -780,6 +827,16 @@ mod tests {
         assert!(!parse_bool_env(Some("0")));
         assert!(!parse_bool_env(Some("off")));
         assert!(!parse_bool_env(None));
+    }
+
+    #[test]
+    fn residency_tiers_env_parser_defaults_on_and_handles_off() {
+        assert!(parse_default_on_env(None));
+        assert!(parse_default_on_env(Some("1")));
+        assert!(parse_default_on_env(Some("on")));
+        assert!(!parse_default_on_env(Some("0")));
+        assert!(!parse_default_on_env(Some("off")));
+        assert!(!parse_default_on_env(Some("FALSE")));
     }
 
     #[test]

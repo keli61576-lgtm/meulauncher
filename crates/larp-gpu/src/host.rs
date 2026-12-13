@@ -15631,6 +15631,13 @@ impl Host {
             }
         };
         crate::hostmem::heap(pool, &heap);
+        if pool == Pool::FedHeap {
+            crate::cardmem::set_residency_priority(
+                &self.device,
+                &heap,
+                windows::Win32::Graphics::Direct3D12::D3D12_RESIDENCY_PRIORITY_HIGH,
+            );
+        }
         let buffer = self.uav_buffer_from(&heap, 0, size)?;
         note_buffer("unordered access, over a heap of its own", &buffer, size);
         Some((buffer, heap))
@@ -15680,6 +15687,13 @@ impl Host {
             return None;
         }
         crate::hostmem::heap(pool, &heap);
+        if pool == Pool::FedHeap {
+            crate::cardmem::set_residency_priority(
+                &self.device,
+                &heap,
+                windows::Win32::Graphics::Direct3D12::D3D12_RESIDENCY_PRIORITY_HIGH,
+            );
+        }
         note_buffer("unordered access, over a heap of its own the CPU maps", &buffer, size);
         Some((buffer, heap, data.cast()))
     }
