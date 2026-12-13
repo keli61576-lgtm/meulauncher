@@ -487,21 +487,40 @@ struct State {
     kept: u32,
 }
 
+/// Threshold at/below which `LARP_ARENA_KEEP` defaults to 0 MB so returned
+/// streaming arena pages are immediately decommitted instead of holding
+/// 256 MB of physical RAM on 16 GB systems (16.5 GiB absorbs firmware rounding).
+const LOW_RAM_ARENA_KEEP_THRESHOLD: u64 = (16 << 30) + (512 << 20);
+
+fn default_arena_keep_mb(total_ram_bytes: Option<u64>) -> u64 {
+    match total_ram_bytes {
+        Some(total) if total <= LOW_RAM_ARENA_KEEP_THRESHOLD => 0,
+        _ => 256,
+    }
+}
+
 /// Up to this many arena pages given back stay committed instead of being
 /// decommitted (`VirtualFree`) and re-committed on the next allocation.
-/// Default 256 MB; set `LARP_ARENA_KEEP=0` to disable.
+/// Default 256 MB on >16 GB hosts, or 0 MB on <=16 GB hosts; set `LARP_ARENA_KEEP=0`
+/// (or `256`) to override.
 fn keep_pages() -> u32 {
     static PAGES: OnceLock<u32> = OnceLock::new();
     *PAGES.get_or_init(|| {
-        let mb: u64 = std::env::var("LARP_ARENA_KEEP")
+        let total_ram = crate::host::total_physical_ram();
+        let explicit = std::env::var("LARP_ARENA_KEEP")
             .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(256);
+            .and_then(|v| v.trim().parse::<u64>().ok());
+        let mb: u64 = explicit.unwrap_or_else(|| default_arena_keep_mb(total_ram));
         let pages = (mb.min(1 << 20) << 20) / PAGE as u64;
         if pages > 0 {
             tracing::info!(
                 mb,
                 "streamed memory: up to {mb} MB of returned arena pages stay committed (set LARP_ARENA_KEEP=0 to disable)"
+            );
+        } else if explicit.is_none() {
+            tracing::info!(
+                total_ram_mb = total_ram.unwrap_or(0) >> 20,
+                "streamed memory: arena keep-list auto-disabled on <=16 GB RAM host (saves 256 MB RAM; set LARP_ARENA_KEEP=256 to restore)"
             );
         }
         pages as u32
@@ -2198,5 +2217,13 @@ mod tests {
         assert_eq!(TEST_USED.load(Relaxed), 0);
         assert_all_waiters_zero();
         assert_eq!(BREACHES.load(Relaxed), breaches_before);
+    }
+
+    #[test]
+    fn arena_keep_defaults_to_zero_on_sixteen_gb_or_less() {
+        assert_eq!(default_arena_keep_mb(Some(16 << 30)), 0);
+        assert_eq!(default_arena_keep_mb(Some((16 << 30) - (256 << 20))), 0);
+        assert_eq!(default_arena_keep_mb(Some(32 << 30)), 256);
+        assert_eq!(default_arena_keep_mb(None), 256);
     }
 }

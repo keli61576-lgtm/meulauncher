@@ -601,6 +601,17 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
     ok.then_some(m.ullAvailPhys)
 }
 
+/// Total physical RAM installed on the host in bytes, from `GlobalMemoryStatusEx`.
+pub(crate) fn total_physical_ram() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: plain data the call fills in.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: a sized structure.
+    let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
+    ok.then_some(m.ullTotalPhys)
+}
+
 /// The commit headroom on the host in bytes: the memory the system could
 /// still hand out before the commit limit — RAM plus the pagefile — is
 /// reached (`GlobalMemoryStatusEx`'s `ullAvailPageFile`). The other half
@@ -1630,12 +1641,16 @@ pub(crate) const HITCH_FRAME_WAIT: usize = 7;
 pub(crate) const HITCH_HEAPFEED: usize = 8;
 pub(crate) const HITCH_PSO_WAIT: usize = 9;
 static HITCH_US: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+static FRAME_PHASE_US: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
 static HITCH_DRAWN_PREV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 #[inline]
 pub(crate) fn note_hitch_us(slot: usize, us: u64) {
-    if us > 0 && hitch_threshold_us() != 0 {
-        HITCH_US[slot].fetch_add(us, Ordering::Relaxed);
+    if us > 0 {
+        FRAME_PHASE_US[slot].fetch_add(us, Ordering::Relaxed);
+        if hitch_threshold_us() != 0 {
+            HITCH_US[slot].fetch_add(us, Ordering::Relaxed);
+        }
     }
 }
 
@@ -14287,6 +14302,9 @@ impl Meter {
         let [cpu, gpu] = [0, 1].map(|i| {
             SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames
         });
+        let phase = FRAME_PHASE_US
+            .each_ref()
+            .map(|c| c.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
         let [copy_ms, copy_mb] = [0, 1].map(|i| {
             let scale = if i % 2 == 0 { 1e3 } else { 1e6 };
             PREPARING[i].swap(0, Ordering::Relaxed) as f64 / scale / frames
@@ -14551,6 +14569,17 @@ impl Meter {
                  on the GPU; {back_ms:.1} ms copying back {back_mb:.1} MB), {draws:.0} draws/frame; dropped per frame: \
                  {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions",
                 making = crate::pipeline::making(),
+            );
+            let unattributed_ms = (ms - cpu - gpu - phase[HITCH_PRESENT]).max(0.0);
+            tracing::info!(
+                "frame phases (ms/frame): present={:.1} thin_wait={:.1} pre_prep={:.1} frame_wait={:.1} heapfeed={:.1} pso_wait={:.1} unattributed={:.1}",
+                phase[HITCH_PRESENT],
+                phase[HITCH_THIN_WAIT],
+                phase[HITCH_PRE_PREP],
+                phase[HITCH_FRAME_WAIT],
+                phase[HITCH_HEAPFEED],
+                phase[HITCH_PSO_WAIT],
+                unattributed_ms,
             );
             crate::cardzones::report();
             if let Some(report) = ON_EVERY_REPORT.get() {

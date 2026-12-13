@@ -3,10 +3,19 @@
 use std::sync::Once;
 use std::time::{Duration, Instant};
 
-/// Looks for views, then the thread ends.
+/// Initial startup looks before switching to low-RAM maintenance.
 const LOOKS: u32 = 5;
+/// Interval between long-session RAM pressure checks after the initial startup looks.
+const MAINTENANCE_INTERVAL_SECS: u64 = 180;
+/// Free physical RAM floor (2.5 GiB): below this, re-trim NVIDIA DXCache views
+/// that the driver has faulted back into the working set during long sessions.
+const LOW_PHYS_RAM_FLOOR_BYTES: u64 = 2560 << 20;
 const PIECE: usize = 64 << 20;
 const PAGE: usize = 4096;
+
+fn needs_maintenance_retrim(avail_phys_bytes: Option<u64>, floor_bytes: u64) -> bool {
+    avail_phys_bytes.is_some_and(|avail| avail < floor_bytes)
+}
 
 /// Seconds between looks and whether views are taken out; `None` off.
 fn switch() -> Option<(u64, bool)> {
@@ -109,6 +118,38 @@ fn run(every: u64, trim: bool) {
                     mb(back),
                 )
             },
+            skipped,
+            t0.elapsed().as_millis(),
+        );
+    }
+    if !trim {
+        return;
+    }
+    let mut pass = 0u64;
+    loop {
+        std::thread::sleep(Duration::from_secs(MAINTENANCE_INTERVAL_SECS));
+        let avail_phys = crate::host::available_physical_ram();
+        if !needs_maintenance_retrim(avail_phys, LOW_PHYS_RAM_FLOOR_BYTES) {
+            continue;
+        }
+        pass += 1;
+        let t0 = Instant::now();
+        let views = find();
+        let mapped: u64 = views.iter().map(|v| v.len as u64).sum();
+        let mut skipped = 0u64;
+        for view in &views {
+            skipped += take_out(view);
+        }
+        let avail_after = crate::host::available_physical_ram();
+        let mb = |b: u64| b >> 20;
+        tracing::info!(
+            "driver shader cache (LARP_DRIVER_CACHE_TRIM), low-RAM maintenance pass {pass}: {} views of {} MB re-trimmed \
+             (avail_phys {} MB -> {} MB, floor {} MB); pieces skipped {} (must be 0); {} ms",
+            views.len(),
+            mb(mapped),
+            mb(avail_phys.unwrap_or(0)),
+            mb(avail_after.unwrap_or(0)),
+            mb(LOW_PHYS_RAM_FLOOR_BYTES),
             skipped,
             t0.elapsed().as_millis(),
         );
@@ -329,5 +370,14 @@ mod tests {
         assert!(!is_driver_cache(
             r"\Device\HarddiskVolume3\Users\x\AppData\Local\D3DSCache\31ef\a.dxcache-shm"
         ));
+    }
+
+    #[test]
+    fn low_ram_maintenance_only_retriggers_below_floor() {
+        assert!(needs_maintenance_retrim(Some(870 << 20), LOW_PHYS_RAM_FLOOR_BYTES));
+        assert!(needs_maintenance_retrim(Some(2559 << 20), LOW_PHYS_RAM_FLOOR_BYTES));
+        assert!(!needs_maintenance_retrim(Some(2560 << 20), LOW_PHYS_RAM_FLOOR_BYTES));
+        assert!(!needs_maintenance_retrim(Some(4096 << 20), LOW_PHYS_RAM_FLOOR_BYTES));
+        assert!(!needs_maintenance_retrim(None, LOW_PHYS_RAM_FLOOR_BYTES));
     }
 }
