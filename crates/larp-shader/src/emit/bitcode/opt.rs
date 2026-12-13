@@ -13206,6 +13206,7 @@ mod pr3145_tests {
         let mut s = crate::emit::shader::Shader::new(false);
         let b = s.entry;
         let ptr_i = s.m.global("in_i", s.t.i32, 3);
+        let ptr_i2 = s.m.global("out_i2", s.t.i32, 3);
         let ptr_f = s.m.global("in_f", s.t.f32, 3);
         let iv = s.m.load(b, ptr_i);
         let fv = s.m.load(b, ptr_f);
@@ -13225,7 +13226,7 @@ mod pr3145_tests {
         let clamped = s.op(b, "binary.f32", Attr::ReadNone, s.t.f32, 35, &[sat, zero_bitcast]);
 
         s.m.store(b, ptr_i, ubfe0);
-        s.m.store(b, ptr_i, ubfe_shr);
+        s.m.store(b, ptr_i2, ubfe_shr);
         s.m.store(b, ptr_f, clamped);
         s.m.terminate(b, Term::Ret);
 

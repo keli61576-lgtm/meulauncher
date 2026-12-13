@@ -125,6 +125,42 @@ fn class_mask_zero_nan_distinction() {
     assert!(class_mask_distinguishes_zero_and_nan(0x0001));
 }
 
+#[cfg(test)]
+#[test]
+fn med3_constant_clamp_unwraps_bitcast_i32_constants() {
+    let mut m = Module::default();
+    let f32t = m.float();
+    let b = m.new_block();
+    let ptr = m.global("x", f32t, 3);
+    let dyn_x = m.load(b, ptr);
+
+    let zero_i = m.i32(0);
+    let one_i = m.i32(0x3f80_0000);
+    let hi_i = m.i32(0x477f_8000);
+    let zero_f = m.cast(b, Cast::Bitcast, zero_i, f32t);
+    let one_f = m.cast(b, Cast::Bitcast, one_i, f32t);
+    let hi_f = m.cast(b, Cast::Bitcast, hi_i, f32t);
+
+    assert_eq!(med3_constant_clamp(&m, dyn_x, zero_f, one_f), Some((dyn_x, 0.0, 1.0)));
+    assert_eq!(
+        med3_constant_clamp(&m, hi_f, dyn_x, zero_f),
+        Some((dyn_x, 0.0, f32::from_bits(0x477f_8000)))
+    );
+}
+
+fn med3_constant_clamp(m: &Module, a: V, b: V, third: V) -> Option<(V, f32, f32)> {
+    let fa = m.float_k(a).filter(|x| x.is_finite());
+    let fb = m.float_k(b).filter(|x| x.is_finite());
+    let fc = m.float_k(third).filter(|x| x.is_finite());
+    let (x, f0, f1) = match (fa, fb, fc) {
+        (Some(x), Some(y), _) => (third, x, y),
+        (Some(x), _, Some(y)) => (b, x, y),
+        (_, Some(x), Some(y)) => (a, x, y),
+        _ => return None,
+    };
+    Some(if f0 <= f1 { (x, f0, f1) } else { (x, f1, f0) })
+}
+
 /// Returns `true` if a 10-bit `v_cmp_class_*` mask can distinguish `+-0.0` (bits 5..=6)
 /// from `sNaN`/`qNaN` (bits 0..=1). When both bit pairs match (`0b00` or `0b11` each),
 /// legacy `0 * Inf = 0` vs IEEE `0 * Inf = NaN` yields the exact same class bit.
@@ -5984,42 +6020,6 @@ impl<'a> Lower<'a> {
         let inf = self.s.m.i32(0x7F80_0000);
         self.s.m.cmp(c, pred::IUGT, abs, inf)
     }
-
-#[cfg(test)]
-#[test]
-fn med3_constant_clamp_unwraps_bitcast_i32_constants() {
-    let mut m = Module::default();
-    let f32t = m.float();
-    let b = m.new_block();
-    let ptr = m.global("x", f32t, 3);
-    let dyn_x = m.load(b, ptr);
-
-    let zero_i = m.i32(0);
-    let one_i = m.i32(0x3f80_0000);
-    let hi_i = m.i32(0x477f_8000);
-    let zero_f = m.cast(b, Cast::Bitcast, zero_i, f32t);
-    let one_f = m.cast(b, Cast::Bitcast, one_i, f32t);
-    let hi_f = m.cast(b, Cast::Bitcast, hi_i, f32t);
-
-    assert_eq!(med3_constant_clamp(&m, dyn_x, zero_f, one_f), Some((dyn_x, 0.0, 1.0)));
-    assert_eq!(
-        med3_constant_clamp(&m, hi_f, dyn_x, zero_f),
-        Some((dyn_x, 0.0, f32::from_bits(0x477f_8000)))
-    );
-}
-
-fn med3_constant_clamp(m: &Module, a: V, b: V, third: V) -> Option<(V, f32, f32)> {
-    let fa = m.float_k(a).filter(|x| x.is_finite());
-    let fb = m.float_k(b).filter(|x| x.is_finite());
-    let fc = m.float_k(third).filter(|x| x.is_finite());
-    let (x, f0, f1) = match (fa, fb, fc) {
-        (Some(x), Some(y), _) => (third, x, y),
-        (Some(x), _, Some(y)) => (b, x, y),
-        (_, Some(x), Some(y)) => (a, x, y),
-        _ => return None,
-    };
-    Some(if f0 <= f1 { (x, f0, f1) } else { (x, f1, f0) })
-}
 
     /// The median of three. With a NaN among them the hardware gives the
     /// minimum of the three instead (the host's minimum skips NaNs, so that
