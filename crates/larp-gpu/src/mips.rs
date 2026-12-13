@@ -2118,6 +2118,20 @@ const COMPACT_HEAPS: usize = 64;
 const SPARSE_MILLI: u64 = 500;
 /// Relocations refused in a look before it ends (no room in fuller heaps).
 const COMPACT_MOST_REFUSED: u32 = 4;
+/// Frames to wait after compaction hits `no_room` or finds nothing movable.
+const COMPACT_REFUSED_COOLDOWN_FRAMES: u64 = 45;
+const COMPACT_IDLE_COOLDOWN_FRAMES: u64 = 30;
+static COMPACT_NEXT_FRAME: AtomicU64 = AtomicU64::new(0);
+
+fn compaction_cooldown(moved: usize, refused: u32) -> u64 {
+    if refused >= COMPACT_MOST_REFUSED {
+        COMPACT_REFUSED_COOLDOWN_FRAMES
+    } else if moved == 0 {
+        COMPACT_IDLE_COOLDOWN_FRAMES
+    } else {
+        0
+    }
+}
 
 /// Since the start: textures moved and their bytes, kept ones dropped from
 /// sparse heaps, moves refused.
@@ -2160,6 +2174,10 @@ fn single_plane_subresources(desc: &D3D12_RESOURCE_DESC) -> Option<u32> {
 /// fragmentation without holding up streaming workers on the handles lock.
 /// The move itself always rechecks the live handles and the allocator.
 fn check_compaction() {
+    let frame = crate::frame::current();
+    if frame < COMPACT_NEXT_FRAME.load(Relaxed) {
+        return;
+    }
     static COMPACT_ALWAYS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let always = *COMPACT_ALWAYS.get_or_init(|| {
         std::env::var("LARP_COMPACT_TEXTURES")
@@ -2174,6 +2192,7 @@ fn check_compaction() {
     }
     let Some((sparse, free)) = crate::texheap::sparse(SPARSE_MILLI, COMPACT_HEAPS) else { return };
     if sparse.is_empty() || free == 0 {
+        COMPACT_NEXT_FRAME.store(frame.saturating_add(COMPACT_IDLE_COOLDOWN_FRAMES), Relaxed);
         return;
     }
     // Under pressure we can retry on the next frame if a worker is
@@ -2181,7 +2200,11 @@ fn check_compaction() {
     if let Ok(mut guard) = MIPS.try_lock()
         && let Some(m) = guard.as_mut()
     {
-        compact(m, &sparse);
+        let (moved, refused) = compact(m, &sparse);
+        let wait = compaction_cooldown(moved, refused);
+        if wait > 0 {
+            COMPACT_NEXT_FRAME.store(frame.saturating_add(wait), Relaxed);
+        }
     }
 }
 
@@ -2193,8 +2216,8 @@ fn compaction_pressure(figures: Option<(u64, u64)>, always: bool) -> Option<bool
     }
 }
 
-fn compact(m: &mut Mips, sparse: &[u64]) {
-    let Some(host) = crate::host::host() else { return };
+fn compact(m: &mut Mips, sparse: &[u64]) -> (usize, u32) {
+    let Some(host) = crate::host::host() else { return (0, 0) };
     let rank = |heap: u64| sparse.iter().position(|&h| h == heap);
     // Kept textures there go first: nothing shows them.
     let frame = crate::frame::current();
@@ -2275,6 +2298,7 @@ fn compact(m: &mut Mips, sparse: &[u64]) {
     }
     COMPACTED[0].fetch_add(moved as u64, Relaxed);
     COMPACTED[1].fetch_add(bytes, Relaxed);
+    (moved, refused)
 }
 
 /// The compaction since the start (the budget's line, `crate::cardmem`):
@@ -3444,7 +3468,10 @@ pub(crate) fn line(frames: f64) {
 
 #[cfg(test)]
 mod kept_limit_tests {
-    use super::{compaction_pressure, kept_limit};
+    use super::{
+        COMPACT_IDLE_COOLDOWN_FRAMES, COMPACT_MOST_REFUSED, COMPACT_REFUSED_COOLDOWN_FRAMES,
+        compaction_cooldown, compaction_pressure, kept_limit,
+    };
 
     #[test]
     fn heap_scans_require_pressure_or_an_explicit_override() {
@@ -3464,6 +3491,15 @@ mod kept_limit_tests {
         assert_eq!(kept_limit(u64::MAX, None), 512 << 20);
         assert_eq!(kept_limit(7680 << 20, Some(0)), 0);
         assert_eq!(kept_limit(7680 << 20, Some(1024 << 20)), 1024 << 20);
+    }
+
+    #[test]
+    fn compaction_backs_off_after_refusals_or_idle_scans() {
+        assert_eq!(compaction_cooldown(4, 0), 0);
+        assert_eq!(compaction_cooldown(2, COMPACT_MOST_REFUSED - 1), 0);
+        assert_eq!(compaction_cooldown(0, 0), COMPACT_IDLE_COOLDOWN_FRAMES);
+        assert_eq!(compaction_cooldown(0, COMPACT_MOST_REFUSED), COMPACT_REFUSED_COOLDOWN_FRAMES);
+        assert_eq!(compaction_cooldown(3, COMPACT_MOST_REFUSED), COMPACT_REFUSED_COOLDOWN_FRAMES);
     }
 }
 

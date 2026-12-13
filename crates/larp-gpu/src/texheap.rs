@@ -310,13 +310,15 @@ pub(crate) fn relocate(host: &crate::host::Host, old: &ID3D12Resource) -> Option
 /// (`card_over`), the quarter is not waited for: the streaming pressure
 /// thins textures then.
 /// (LarpCity PR #5691: heap compaction.)
+/// [`compaction_wanted`]'s free space floor, in heaps and absolute bytes.
+const COMPACT_SLACK_BLOCKS: u64 = 3;
+const COMPACT_MIN_FREE_BYTES: u64 = 96 << 20;
+
 pub(crate) fn compaction_wanted(heaps: u64, taken: u64, block: u64, card_over: bool) -> bool {
     let free = heaps.saturating_sub(taken);
-    block != 0 && free >= block * COMPACT_SLACK_BLOCKS && (card_over || free * 4 >= heaps)
+    let floor = block.saturating_mul(COMPACT_SLACK_BLOCKS).max(COMPACT_MIN_FREE_BYTES);
+    block != 0 && free >= floor && (card_over || free * 4 >= heaps)
 }
-
-/// [`compaction_wanted`]'s free space, in heaps. (LarpCity PR #5691.)
-const COMPACT_SLACK_BLOCKS: u64 = 3;
 
 /// The pools' heaps, their count and bytes, and the bytes of all the
 /// allocator's heaps (the rest are heaps of one texture); `None` before
@@ -412,6 +414,16 @@ mod tests {
         // The allocator's own slack is never moved for.
         assert!(!super::compaction_wanted(40 * B, 38 * B, B, true));
         assert!(!super::compaction_wanted(10 * B, 0, 0, true));
+    }
+
+    #[test]
+    fn small_texture_blocks_do_not_thrash_compaction_on_tight_pools() {
+        const B: u64 = 16 << 20;
+        let heaps = 840 << 20;
+        // 79 MiB free out of 840 MiB (> 3 * 16 MiB, < 96 MiB floor): do not thrash compaction.
+        assert!(!super::compaction_wanted(heaps, heaps - (79 << 20), B, true));
+        // 112 MiB free out of 840 MiB (>= 96 MiB floor) under card pressure: compact.
+        assert!(super::compaction_wanted(heaps, heaps - (112 << 20), B, true));
     }
 
     unsafe extern "C" {
