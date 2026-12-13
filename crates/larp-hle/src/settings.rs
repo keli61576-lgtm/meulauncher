@@ -27,7 +27,7 @@ mod menu;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use larp_game::hooks::SettingsManager;
 use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, ScreenEffect, Setting, Target, When, size, size_of};
@@ -125,6 +125,16 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 /// A change waits for the manager's update: the one thing the update's
 /// hook reads while none does.
 static QUEUED: AtomicBool = AtomicBool::new(false);
+/// Whether `frame_settings_mgr_needs_update` is hooked (changes take effect
+/// live, and [`asking`] runs every frame so the LOD hold rides on it).
+static LIVE: AtomicBool = AtomicBool::new(false);
+/// Effective world LOD scale the `lod_scale` or `draw_scale` option wants
+/// held, as f32 bits (`0` = nothing asked).
+static LOD_WANT: AtomicU32 = AtomicU32::new(0);
+/// Address of the title's world LOD scale global (`0` until installed).
+static LOD_SCALE_AT: AtomicUsize = AtomicUsize::new(0);
+/// Cap how many correction log lines are printed per run.
+static LOD_SAID: AtomicU8 = AtomicU8::new(0);
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
@@ -485,10 +495,79 @@ pub fn hooked(manager: &'static SettingsManager, live: bool) {
         s.manager = Some(manager);
         s.live = live;
     }
+    LIVE.store(live, Ordering::Release);
     #[cfg(feature = "diagnostics")]
     if live {
         let _ = count::TABLE.set(manager);
         larp_gpu::on_report(count::report);
+    }
+}
+
+/// Whether `frame_settings_mgr_needs_update` was hooked on this run.
+pub fn live() -> bool {
+    LIVE.load(Ordering::Acquire)
+}
+
+/// Installs the mapped address of the title's world LOD scale global (`base + r.scale`).
+pub fn lod_scale_at(at: usize) {
+    LOD_SCALE_AT.store(at, Ordering::Relaxed);
+}
+
+/// Computes the effective `lod_scale` value our settings want held:
+/// explicit `lod_scale` if set, otherwise `base * draw_scale` (matching
+/// `apply_draw_scale`), or `None` when neither asks to override the title.
+fn effective_lod_scale(opts: &[Opt]) -> Option<f64> {
+    let lod = opts.iter().find(|o| o.def.key == "lod_scale")?;
+    if let Some(v) = lod.written() {
+        return Some(v);
+    }
+    let scale = draw_scale_value(opts)?;
+    let base = lod.title?;
+    (base > 0.0).then(|| (base * scale).clamp(0.15, 4.0))
+}
+
+fn lod_want(want: Option<f64>) {
+    LOD_WANT.store(want.map_or(0, |v| (v as f32).to_bits()), Ordering::Relaxed);
+}
+
+/// Writes `want` (f32 bits) into `at` if `want != 0`, `at != 0`, and the
+/// title's current value differs. Returns the previous bits if overwritten.
+fn lod_hold(want: u32, at: usize) -> Option<u32> {
+    if want == 0 || at == 0 {
+        return None;
+    }
+    // SAFETY: `at` is the mapped title global (or a test cell) holding a 32-bit float.
+    let was = unsafe { (at as *const u32).read_volatile() };
+    if was == want {
+        return None;
+    }
+    // SAFETY: writable global in the mapped title image; atomic-sized 32-bit store.
+    unsafe { (at as *mut u32).write_volatile(want) };
+    Some(was)
+}
+
+fn lod_say(said: &AtomicU8) -> bool {
+    let n = said.load(Ordering::Relaxed);
+    if n >= 16 {
+        return false;
+    }
+    said.store(n + 1, Ordering::Relaxed);
+    true
+}
+
+/// Restores the world LOD scale whenever the title's LOD start-up (+0x1df504d)
+/// or subsystem init (+0x5c7c855) clobbers it back to 1.0 or 0.0.
+pub fn lod_scale_once() {
+    let want = LOD_WANT.load(Ordering::Relaxed);
+    let Some(was) = lod_hold(want, LOD_SCALE_AT.load(Ordering::Relaxed)) else {
+        return;
+    };
+    if lod_say(&LOD_SAID) {
+        tracing::info!(
+            "settings: object detail distance put back to {} (the title's LOD start-up stored {})",
+            f32::from_bits(want),
+            f32::from_bits(was)
+        );
     }
 }
 
@@ -797,6 +876,7 @@ pub unsafe fn applying(block: *mut u8) {
             ours.push(format!("draw_scale {}%", (scale * 100.0).round() as u32));
         }
     }
+    lod_want(effective_lod_scale(&s.opts));
     // SAFETY: the caller's block, writable.
     unsafe { ui_layout(block, first) };
     if first {
@@ -993,6 +1073,16 @@ pub unsafe fn updating(manager: usize) {
 /// `manager` must be the title's settings manager, at the entry of its
 /// update's condition.
 pub unsafe fn asking(manager: usize) {
+    // SAFETY: the caller's.
+    unsafe { hand_over(manager) };
+    lod_scale_once();
+}
+
+/// [`asking`]'s hand-over of a waiting change to the manager's set.
+///
+/// # Safety
+/// As [`asking`].
+unsafe fn hand_over(manager: usize) {
     #[cfg(feature = "diagnostics")]
     count::asked();
     if !QUEUED.load(Ordering::Acquire) {
@@ -1056,6 +1146,7 @@ pub unsafe fn asking(manager: usize) {
         // SAFETY: our copy, BLOCK_SIZE bytes.
         unsafe { apply_draw_scale(block, &s.opts, scale) };
     }
+    lod_want(effective_lod_scale(&s.opts));
     QUEUED.store(false, Ordering::Release);
     drop(guard);
     if given.is_empty() {
@@ -1223,5 +1314,43 @@ mod tests {
         *state() = None;
         larp_gpu::rr::ask(None);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn the_lod_hold_corrects_only_a_differing_value_and_says_it_sixteen_times() {
+        let mut cell = 1.0f32.to_bits();
+        let at = std::ptr::addr_of_mut!(cell) as usize;
+        let read = || unsafe { (at as *const u32).read_volatile() };
+        assert_eq!(lod_hold(0.8f32.to_bits(), at), Some(1.0f32.to_bits()));
+        assert_eq!(f32::from_bits(read()), 0.8);
+        assert_eq!(lod_hold(0.8f32.to_bits(), at), None);
+        assert_eq!(lod_hold(0, at), None);
+        assert_eq!(f32::from_bits(read()), 0.8);
+        assert_eq!(lod_hold(0.8f32.to_bits(), 0), None);
+        let said = AtomicU8::new(0);
+        for i in 0..16 {
+            assert!(lod_say(&said), "line {i}");
+        }
+        assert_eq!(said.load(Ordering::Relaxed), 16);
+        assert!(!lod_say(&said), "sixteen lines a run");
+        assert_eq!(said.load(Ordering::Relaxed), 16);
+    }
+
+    #[test]
+    fn effective_lod_scale_follows_explicit_lod_or_draw_scale() {
+        let lod_def = SETTINGS.iter().find(|s| s.key == "lod_scale").unwrap();
+        let draw_def = SETTINGS.iter().find(|s| s.target == Target::DrawScale).unwrap();
+        let draw_80 = draw_def.choices.iter().position(|c| (c.value - 0.8).abs() < 1e-4);
+        let lod_50 = lod_def.choices.iter().position(|c| (c.value - 0.5).abs() < 1e-4);
+        assert!(draw_80.is_some() && lod_50.is_some());
+        let mut opts = vec![
+            Opt { def: lod_def, wanted: None, running: None, queued: None, title: Some(1.0), env: None },
+            Opt { def: draw_def, wanted: None, running: None, queued: None, title: None, env: None },
+        ];
+        assert_eq!(effective_lod_scale(&opts), None);
+        opts[1].running = draw_80;
+        assert_eq!(effective_lod_scale(&opts), Some(0.8));
+        opts[0].running = lod_50;
+        assert_eq!(effective_lod_scale(&opts), Some(0.5));
     }
 }

@@ -662,6 +662,23 @@ pub struct SettingsManager {
     pub set_slot: usize,
 }
 
+/// The title's own globals for the world LOD scale and the distance made of
+/// it (`larp_hle::settings::lod_scale_once`): the scale is a f32 at
+/// +0xa15e200, reset to 1.0 by the LOD start-up (+0x1df5040, `vmovups
+/// [0xa15e200], xmm0` at +0x1df504d) and to 0.0 by a subsystem init
+/// (+0x5c7c855), while the layer's `lod_scale` / `draw_scale` options wanted
+/// another value for the whole session. The hold puts that value back where
+/// the title's per-frame consumer divides by it. The metres global at
+/// +0x6b520b0 is written only by the title's settings apply and never
+/// clobbered, so the hold never writes it.
+#[derive(Debug, Clone, Copy)]
+pub struct LodScale {
+    /// Offset in the image of the world LOD scale (a f32).
+    pub scale: usize,
+    /// Offset in the image of the distance made of it (a f32).
+    pub metres: usize,
+}
+
 /// The streaming pager's entry points, which the layer's allocator
 /// (`larp_gpu::pager`) replaces whole: every call the rest of the title
 /// makes into the pager for memory, and the readback's destination, which
@@ -1198,6 +1215,10 @@ pub struct Hooks {
     /// `stream_band`).
     pub stream_band: Option<Function>,
     pub settings: Option<SettingsManager>,
+    /// The title's world LOD scale and the metres global beside it, which
+    /// `lod_scale` / `draw_scale` hold across the session (`apps/larp`
+    /// `hooks.rs` `lod_scale`).
+    pub lod_scale: Option<LodScale>,
     pub copy_back: Option<CopyBack>,
     pub mip_counts: Option<MipCounts>,
     pub video_planes: Option<VideoPlanes>,
@@ -1663,6 +1684,10 @@ const HOOKS: &[Hooks] = &[Hooks {
         pending_flag_at: 0x2488,
         restart_flag_at: 0x248B,
         set_slot: 0x40,
+    }),
+    lod_scale: Some(LodScale {
+        scale: 0x0a15_e200,
+        metres: 0x06b5_20b0,
     }),
     copy_back: Some(CopyBack {
         // push rsi, rdi, rbx; sub rsp, 20h.
@@ -2314,5 +2339,14 @@ mod tests {
             .expect("1.0.2.1 turn_limit entry");
         assert_eq!(l.rva, 0x87_52D4);
         assert_eq!(l.old, [0x0F, 0x87, 0x26, 0x03, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn retail_lod_scale_globals_match_build() {
+        let r = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.lod_scale)
+            .expect("1.0.2.1 lod_scale entry");
+        assert_eq!(r.scale, 0x0a15_e200);
+        assert_eq!(r.metres, 0x06b5_20b0);
     }
 }
