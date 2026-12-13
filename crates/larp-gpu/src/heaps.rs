@@ -563,9 +563,11 @@ mod tests {
         assert!(FIXED_TILE_HEAP >= 4 * (1 << 20));
         assert_eq!(fixed_kind(Kind::Card, crate::hostmem::Pool::RayTracing, 1 << 20), Kind::CardTilesFixed);
         assert_eq!(fixed_kind(Kind::Card, crate::hostmem::Pool::RayTracing, 64 << 10), Kind::CardTilesFixed);
-        // Geometry's chunks keep the card's buffer heaps (they are not fixed upstream either),
-        // and so does anything larger than a fixed heap.
-        assert_eq!(fixed_kind(Kind::Card, crate::hostmem::Pool::Geometry, 4 << 20), Kind::Card);
+        // Streamed geometry's 4 MiB chunks also go to dedicated 4 MiB fixed heaps
+        // so freed geometry chunks return VRAM immediately instead of pinning 64 MiB heaps;
+        // anything larger than a fixed heap stays in the card's buffer heaps.
+        assert_eq!(fixed_kind(Kind::Card, crate::hostmem::Pool::Geometry, 4 << 20), Kind::CardTilesFixed);
+        assert_eq!(fixed_kind(Kind::Card, crate::hostmem::Pool::Geometry, 8 << 20), Kind::Card);
         assert_eq!(fixed_kind(Kind::Card, crate::hostmem::Pool::RayTracing, 8 << 20), Kind::Card);
         assert_eq!(fixed_kind(Kind::Upload, crate::hostmem::Pool::RayTracing, 1 << 20), Kind::Upload);
     }
@@ -770,12 +772,17 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
 }
 
 /// The kind a chunk of `len` bytes for `pool` asked of `kind` is taken from: the card's
-/// chunks of ray tracing (the structures' and positions' pool's, `crate::sparse`, which never
-/// move) go to heaps of their own of [`FIXED_TILE_HEAP`] (LarpCity #5692, `15e0c686`); the
-/// rest as asked.
+/// fixed-size chunks of ray tracing and streamed geometry (`crate::sparse`, `crate::pieces`)
+/// go to heaps of their own of [`FIXED_TILE_HEAP`] (`4 MiB`) so freed chunks return VRAM to the
+/// host immediately instead of pinning `64 MiB` card heaps; the rest as asked.
 fn fixed_kind(kind: Kind, pool: crate::hostmem::Pool, len: u64) -> Kind {
     match kind {
-        Kind::Card if matches!(pool, crate::hostmem::Pool::RayTracing) && len <= FIXED_TILE_HEAP => {
+        Kind::Card
+            if matches!(
+                pool,
+                crate::hostmem::Pool::RayTracing | crate::hostmem::Pool::Geometry
+            ) && len <= FIXED_TILE_HEAP =>
+        {
             Kind::CardTilesFixed
         }
         kind => kind,
