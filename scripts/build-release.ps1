@@ -226,6 +226,8 @@ if ($SkipBuild) {
         Write-Host 'PGO: building instrumented apex-core (-C profile-generate)'
         $rustFlagArgs.Add('-C')
         $rustFlagArgs.Add('profile-generate')
+        $rustFlagArgs.Add('--cfg')
+        $rustFlagArgs.Add('apex_pgo_generate')
     } elseif ($PgoUse) {
         $resolvedPgo = (Resolve-Path -LiteralPath $PgoUse).Path
         Write-Host "PGO: optimizing apex-core with $resolvedPgo"

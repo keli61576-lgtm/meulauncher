@@ -297,11 +297,26 @@ pub fn wait_for_previous() {
     }
 }
 
+#[allow(unexpected_cfgs)]
+fn flush_pgo_profile() {
+    #[cfg(apex_pgo_generate)]
+    {
+        unsafe extern "C" {
+            fn __llvm_profile_write_file() -> i32;
+        }
+        // SAFETY: linked by rustc's `-C profile-generate` profiler runtime;
+        // flushes PGO counters before TerminateProcess skips CRT atexit handlers.
+        let rc = unsafe { __llvm_profile_write_file() };
+        tracing::info!(rc, "pgo: flushed LLVM profile counters before exit");
+    }
+}
+
 fn end() {
     // Release stiff DualSense triggers and stop pad rumble before ending.
     super::gameinput::shutdown();
     // Compiled host pipelines kept for the next run.
     larp_gpu::pipeline::save_pipeline_cache();
+    flush_pgo_profile();
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }

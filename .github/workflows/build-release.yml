@@ -67,7 +67,20 @@ jobs:
           if ("${{ inputs.pgo_mode }}" -eq "generate") {
             .\scripts\build-release.ps1 -SkipInstaller -PgoGenerate
           } else {
-            .\scripts\build-release.ps1 -SkipInstaller
+            $rawFiles = @(Get-ChildItem -Path "pgo" -Filter "*.profraw" -ErrorAction SilentlyContinue)
+            if ($rawFiles.Count -gt 0 -and -not (Test-Path -LiteralPath "pgo\apex-core.profdata")) {
+              rustup component add llvm-tools
+              $sysroot = (& rustc --print sysroot).Trim()
+              $profdata = Get-ChildItem -Path $sysroot -Recurse -Filter "llvm-profdata.exe" | Select-Object -First 1 -ExpandProperty FullName
+              if (-not $profdata) { throw "llvm-profdata.exe not found under $sysroot" }
+              New-Item -ItemType Directory -Force -Path "target\pgo" | Out-Null
+              $outProf = (Resolve-Path "target\pgo").Path + "\apex-core.profdata"
+              & $profdata merge -o $outProf @($rawFiles.FullName)
+              if ($LASTEXITCODE -ne 0) { throw "llvm-profdata merge failed with exit code $LASTEXITCODE" }
+              .\scripts\build-release.ps1 -SkipInstaller -PgoUse $outProf
+            } else {
+              .\scripts\build-release.ps1 -SkipInstaller
+            }
           }
 
       - name: Upload build artifacts

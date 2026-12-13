@@ -475,6 +475,22 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
         pipelines = { let [made, loaded, ..] = crate::pipeline::host_counts(); made + loaded },
         "card memory summary"
     );
+    flush_pgo_profile();
+}
+
+#[allow(unexpected_cfgs)]
+fn flush_pgo_profile() {
+    #[cfg(apex_pgo_generate)]
+    {
+        unsafe extern "C" {
+            fn __llvm_profile_write_file() -> i32;
+        }
+        // SAFETY: linked by rustc's `-C profile-generate` profiler runtime;
+        // periodically flushes PGO counters so even launcher Stop (`TerminateProcess`)
+        // leaves a complete `.profraw` on disk.
+        let rc = unsafe { __llvm_profile_write_file() };
+        tracing::info!(rc, "pgo: periodic LLVM profile flush");
+    }
 }
 
 /// The streaming pressure's level now, for the menu and the panel.
