@@ -5985,26 +5985,53 @@ impl<'a> Lower<'a> {
         self.s.m.cmp(c, pred::IUGT, abs, inf)
     }
 
+#[cfg(test)]
+#[test]
+fn med3_constant_clamp_unwraps_bitcast_i32_constants() {
+    let mut m = Module::default();
+    let f32t = m.float();
+    let b = m.new_block();
+    let ptr = m.global("x", f32t, 3);
+    let dyn_x = m.load(b, ptr);
+
+    let zero_i = m.i32(0);
+    let one_i = m.i32(0x3f80_0000);
+    let hi_i = m.i32(0x477f_8000);
+    let zero_f = m.cast(b, Cast::Bitcast, zero_i, f32t);
+    let one_f = m.cast(b, Cast::Bitcast, one_i, f32t);
+    let hi_f = m.cast(b, Cast::Bitcast, hi_i, f32t);
+
+    assert_eq!(med3_constant_clamp(&m, dyn_x, zero_f, one_f), Some((dyn_x, 0.0, 1.0)));
+    assert_eq!(
+        med3_constant_clamp(&m, hi_f, dyn_x, zero_f),
+        Some((dyn_x, 0.0, f32::from_bits(0x477f_8000)))
+    );
+}
+
+fn med3_constant_clamp(m: &Module, a: V, b: V, third: V) -> Option<(V, f32, f32)> {
+    let fa = m.float_k(a).filter(|x| x.is_finite());
+    let fb = m.float_k(b).filter(|x| x.is_finite());
+    let fc = m.float_k(third).filter(|x| x.is_finite());
+    let (x, f0, f1) = match (fa, fb, fc) {
+        (Some(x), Some(y), _) => (third, x, y),
+        (Some(x), _, Some(y)) => (b, x, y),
+        (_, Some(x), Some(y)) => (a, x, y),
+        _ => return None,
+    };
+    Some(if f0 <= f1 { (x, f0, f1) } else { (x, f1, f0) })
+}
+
     /// The median of three. With a NaN among them the hardware gives the
     /// minimum of the three instead (the host's minimum skips NaNs, so that
     /// is the smallest number among them).
     fn med3(&mut self, a: V, b: V, third: V) -> V {
         if self.fast_fp() {
-            let fa = self.s.m.f32_value(a).filter(|x| x.is_finite());
-            let fb = self.s.m.f32_value(b).filter(|x| x.is_finite());
-            let fc = self.s.m.f32_value(third).filter(|x| x.is_finite());
-            let clamp_pair = match (fa, fb, fc) {
-                (Some(x), Some(y), _) => Some((third, (a, x), (b, y))),
-                (Some(x), _, Some(y)) => Some((b, (a, x), (third, y))),
-                (_, Some(x), Some(y)) => Some((a, (b, x), (third, y))),
-                _ => None,
-            };
-            if let Some((x, (v0, f0), (v1, f1))) = clamp_pair {
-                let ((lo_v, lo_f), (hi_v, hi_f)) =
-                    if f0 <= f1 { ((v0, f0), (v1, f1)) } else { ((v1, f1), (v0, f0)) };
+            if let Some((x, lo_f, hi_f)) = med3_constant_clamp(&self.s.m, a, b, third) {
                 if lo_f == 0.0 && hi_f == 1.0 {
                     return self.unary(7, x);
                 }
+                let lo_v = self.s.m.f32(lo_f.to_bits());
+                let hi_v = self.s.m.f32(hi_f.to_bits());
                 let t = self.binary(35, x, lo_v);
                 return self.binary(36, t, hi_v);
             }

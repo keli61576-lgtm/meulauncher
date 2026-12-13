@@ -42,6 +42,9 @@ const SETTLE: Duration = Duration::from_millis(200);
 pub(super) const PAIRS: usize = 6;
 /// How long the better way is kept before the next trial.
 pub(super) const HOLD: Duration = Duration::from_secs(60);
+/// Maximum power-of-two shift applied to [`HOLD`] on consecutive identical valid verdicts
+/// (`HOLD * 2^3` = 480 s).
+const MAX_HOLD_SHIFT: u32 = 3;
 /// After a trial that could compare too few pairs (menus, a loading screen),
 /// how long until the next: not [`HOLD`], which kept the title's threads for
 /// the first ~33 s in the world after every start (JokieDev on #3863, -12%).
@@ -149,6 +152,9 @@ enum Phase {
 #[derive(Debug)]
 pub(super) struct Adapt {
     defer: bool,
+    hold: Duration,
+    last_winner: Option<bool>,
+    streak: u32,
     phase: Phase,
     last: Option<Instant>,
     last_ms: Option<f64>,
@@ -160,6 +166,9 @@ impl Adapt {
     pub(super) fn new(now: Instant) -> Self {
         Adapt {
             defer: true,
+            hold: HOLD,
+            last_winner: None,
+            streak: 0,
             phase: Phase::Trying { since: now, defer: true, window: Window::default(), waiting: None, pairs: Vec::new() },
             last: None,
             last_ms: None,
@@ -170,6 +179,11 @@ impl Adapt {
     /// Whether threads of ours translate now.
     pub(super) fn defer(&self) -> bool {
         self.defer
+    }
+
+    /// Duration of the active keep/retry window.
+    pub(super) fn hold(&self) -> Duration {
+        self.hold
     }
 
     /// A frame presented at `now`, with `drawn` draws counted so far. A
@@ -222,7 +236,18 @@ impl Adapt {
                 }
                 let v = verdict(pairs);
                 self.defer = v.defer;
-                let next = if v.pairs * 2 < PAIRS { RETRY } else { HOLD };
+                let next = if v.pairs * 2 < PAIRS {
+                    RETRY
+                } else {
+                    if self.last_winner == Some(v.defer) {
+                        self.streak = self.streak.saturating_add(1);
+                    } else {
+                        self.last_winner = Some(v.defer);
+                        self.streak = 1;
+                    }
+                    HOLD * (1u32 << self.streak.saturating_sub(1).min(MAX_HOLD_SHIFT))
+                };
+                self.hold = next;
                 self.phase = Phase::Keeping { until: now + next };
                 Some(v)
             }
@@ -357,5 +382,38 @@ mod tests {
         let v = run(&mut a, &mut at, &mut drawn, 16.0, |defer, _| (if defer { 40.0 } else { 33.0 }, 6000));
         assert_eq!(v.len(), 1, "{v:?}");
         assert!(!v[0].defer);
+    }
+
+    #[test]
+    fn repeated_same_verdicts_back_off_hold_and_flip_resets() {
+        let (mut at, mut drawn) = (Instant::now(), 0);
+        let mut a = Adapt::new(at);
+        let title_faster = |defer, _| (if defer { 40.0 } else { 30.0 }, 6000);
+        let ours_faster = |defer, _| (if defer { 24.0 } else { 33.0 }, 6000);
+
+        for shift in 0..=MAX_HOLD_SHIFT {
+            let v = run(&mut a, &mut at, &mut drawn, 14.0, title_faster);
+            assert_eq!(v.len(), 1, "trial shift={shift}: {v:?}");
+            assert!(!v[0].defer);
+            assert_eq!(a.hold(), HOLD * (1u32 << shift));
+            // Advance just past the hold interval so the next run triggers the next trial.
+            at += a.hold() + Duration::from_secs(1);
+            drawn += 6000;
+            assert!(a.frame(at, drawn).is_none());
+        }
+
+        // 5th consecutive identical verdict stays capped at 8 * HOLD.
+        let v = run(&mut a, &mut at, &mut drawn, 14.0, title_faster);
+        assert_eq!(v.len(), 1);
+        assert_eq!(a.hold(), HOLD * (1u32 << MAX_HOLD_SHIFT));
+
+        // Flipping winner resets hold back to 1 * HOLD.
+        at += a.hold() + Duration::from_secs(1);
+        drawn += 6000;
+        assert!(a.frame(at, drawn).is_none());
+        let v = run(&mut a, &mut at, &mut drawn, 14.0, ours_faster);
+        assert_eq!(v.len(), 1);
+        assert!(v[0].defer);
+        assert_eq!(a.hold(), HOLD);
     }
 }

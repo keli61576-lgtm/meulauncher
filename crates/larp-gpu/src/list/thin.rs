@@ -59,8 +59,18 @@ use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 /// the best of 128, 384, 1024 and 4096 at a heavy spot).
 const CHUNK: usize = 384;
 
+/// Larger flush threshold when translating synchronously on the title's own thread
+/// (`!deferring()`): avoids 4x redundant Mutex/Arc/buffer hand-overs when no background
+/// worker is consuming chunks in parallel (still fits in L1d and Pool's 16*CHUNK cap).
+const SYNC_CHUNK: usize = CHUNK * 4;
+
 fn chunk() -> usize {
     CHUNK
+}
+
+#[inline]
+fn flush_threshold() -> usize {
+    if deferring() { chunk() } else { SYNC_CHUNK }
 }
 
 /// Translating threads with a lock of their own of each table ([`LOCKS`]);
@@ -137,7 +147,7 @@ pub(crate) fn frame(now: std::time::Instant) {
             score_ours_over_titles = format_args!("{:.3}", v.ratio),
             "deferred lists (auto): {} translate for the next {} s",
             if v.defer { "threads of ours" } else { "the title's threads" },
-            adapt::HOLD.as_secs(),
+            adapt.hold().as_secs(),
         );
     }
 }
@@ -263,7 +273,7 @@ impl Front {
         }
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
-        if self.words.len() >= chunk() {
+        if self.words.len() >= flush_threshold() {
             self.hand_over();
         }
     }
@@ -286,7 +296,7 @@ impl Front {
         }
         let len = (self.words.len() - at - 1) as u64;
         self.words[at] = op | len << 16;
-        if self.words.len() >= chunk() {
+        if self.words.len() >= flush_threshold() {
             self.hand_over();
         }
     }

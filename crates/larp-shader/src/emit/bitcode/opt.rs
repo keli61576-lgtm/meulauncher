@@ -2952,11 +2952,11 @@ impl Module {
                         *changed = true;
                         return None;
                     }
-                    // Ubfe(width, offset, value): constant-fold or collapse Ubfe(w, off, x << off) -> x & mask.
+                    // Ubfe(width, offset, value): constant-fold or collapse zero-offset to And / Ubfe(w, off, x << off) -> x & mask.
                     if opcode == 52
                         && let (Some(w), Some(off)) = (self.int_value(a), self.int_value(b))
-                        && w < 32
-                        && off < 32
+                        && (0..32).contains(&w)
+                        && (0..32).contains(&off)
                     {
                         let (w, off) = (w as u32, off as u32);
                         if w == 0 {
@@ -2971,8 +2971,13 @@ impl Module {
                             };
                             return Some(self.i32(res));
                         }
-                        if off > 0
-                            && let V::Inst(ci) = c
+                        if off == 0 {
+                            let m = self.i32((1u32 << w) - 1);
+                            self.insts[i as usize].op = Op::Bin(Bin::And, c, m);
+                            *changed = true;
+                            return None;
+                        }
+                        if let V::Inst(ci) = c
                             && let Op::Bin(Bin::Shl, x, sk) = self.insts[ci as usize].op
                             && self.int_k(sk) == Some((32, u64::from(off)))
                         {
@@ -3003,7 +3008,7 @@ impl Module {
                     }
                     if self.fast_fp {
                         for (v, k) in [(a, b), (b, a)] {
-                            if let Some(k) = self.f32_value(k)
+                            if let Some(k) = self.float_k(k)
                                 && (if op_code == 35 { k <= 0.0 } else { k >= 1.0 })
                                 && self.is_unit_interval(v, 3)
                             {
@@ -13194,5 +13199,52 @@ mod pr3145_tests {
             .any(|&id| matches!(&s.m.insts[id as usize].op, Op::Call(f, args) if s.m.funcs[*f as usize].name == "dx.op.unary.f32" && s.m.int_value(args[0]) == Some(7)));
         assert!(!has_binary_f32, "med3(x, 0.0, 1.0) should collapse all FMin/FMax calls");
         assert!(has_sat, "med3(x, 0.0, 1.0) should fold to Saturate(x)");
+    }
+
+    #[test]
+    fn folds_zero_offset_ubfe_and_bitcast_unit_clamp() {
+        let mut s = crate::emit::shader::Shader::new(false);
+        let b = s.entry;
+        let ptr_i = s.m.global("in_i", s.t.i32, 3);
+        let ptr_f = s.m.global("in_f", s.t.f32, 3);
+        let iv = s.m.load(b, ptr_i);
+        let fv = s.m.load(b, ptr_f);
+
+        let k24 = s.m.i32(24);
+        let k0 = s.m.i32(0);
+        let k8 = s.m.i32(8);
+
+        // Ubfe(24, 0, iv) -> And(iv, 0x00ff_ffff)
+        let ubfe0 = s.op(b, "tertiary.i32", Attr::ReadNone, s.t.i32, 52, &[k24, k0, iv]);
+        // Ubfe(24, 0, LShr(iv, 8)) -> LShr(iv, 8) (both Ubfe and And eliminated)
+        let shifted = s.m.bin(b, Bin::LShr, iv, k8);
+        let ubfe_shr = s.op(b, "tertiary.i32", Attr::ReadNone, s.t.i32, 52, &[k24, k0, shifted]);
+        // FMax(Saturate(fv), bitcast(0i32 -> f32)) -> Saturate(fv)
+        let zero_bitcast = s.m.cast(b, Cast::Bitcast, k0, s.t.f32);
+        let sat = s.op(b, "unary.f32", Attr::ReadNone, s.t.f32, 7, &[fv]);
+        let clamped = s.op(b, "binary.f32", Attr::ReadNone, s.t.f32, 35, &[sat, zero_bitcast]);
+
+        s.m.store(b, ptr_i, ubfe0);
+        s.m.store(b, ptr_i, ubfe_shr);
+        s.m.store(b, ptr_f, clamped);
+        s.m.terminate(b, Term::Ret);
+
+        s.m.set_fast_fp(true);
+        s.m.optimise(DEAD | FOLD | REUSE | INT_RANGE);
+
+        let V::Inst(ui) = ubfe0 else { unreachable!() };
+        assert!(matches!(
+            s.m.insts[ui as usize].op,
+            Op::Bin(Bin::And, a, m) if a == iv && s.m.int_value(m) == Some(0x00ff_ffff)
+        ));
+        let stored: Vec<V> = s.m.blocks[b]
+            .body
+            .iter()
+            .filter_map(|&id| match s.m.insts[id as usize].op {
+                Op::Store(_, val) => Some(val),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(stored, [ubfe0, shifted, sat]);
     }
 }
