@@ -50,12 +50,70 @@
 
 use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
+
+/// DirectX 12 Agility SDK 1.618+ Tight Alignment feature & flag.
+const D3D12_FEATURE_D3D12_TIGHT_ALIGNMENT: D3D12_FEATURE = D3D12_FEATURE(54);
+const D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT: D3D12_RESOURCE_FLAGS = D3D12_RESOURCE_FLAGS(0x400);
+/// Minimum placement granularity (4 KiB) for tightly-aligned buffers (16x finer than 64 KiB `STEP`).
+const TIGHT_STEP: u64 = 4 << 10;
+/// Cumulative bytes saved by tight buffer alignment vs 64 KiB `STEP` (since start).
+static TIGHT_SAVED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Total megabytes saved by D3D12 Tight Alignment on placed buffers since startup.
+pub(crate) fn tight_saved_mb() -> u64 {
+    TIGHT_SAVED_BYTES.load(Ordering::Relaxed) >> 20
+}
+
+fn tight_alignment_tier(device: &ID3D12Device) -> u32 {
+    static TIER: OnceLock<u32> = OnceLock::new();
+    *TIER.get_or_init(|| {
+        if matches!(
+            std::env::var("LARP_TIGHT_ALIGNMENT").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO")
+        ) {
+            tracing::info!("dx12 tight alignment disabled via LARP_TIGHT_ALIGNMENT");
+            return 0;
+        }
+        let mut tier: u32 = 0;
+        // SAFETY: `D3D12_FEATURE_DATA_D3D12_TIGHT_ALIGNMENT` is a single `u32` tier field.
+        let ok = unsafe {
+            device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_TIGHT_ALIGNMENT,
+                (&raw mut tier).cast(),
+                std::mem::size_of_val(&tier) as u32,
+            )
+        }
+        .is_ok();
+        let supported = if ok { tier } else { 0 };
+        tracing::info!(
+            tier = supported,
+            active = supported >= 1,
+            "dx12 tight alignment (Agility SDK 1.618+): placed buffer granularity check"
+        );
+        supported
+    })
+}
+
+fn can_use_tight_alignment(flags: D3D12_RESOURCE_FLAGS) -> bool {
+    !flags.contains(D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER)
+        && !flags.contains(D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE)
+}
+
+fn fit_aligned(at: u64, n: u64, len: u64, align: u64) -> Option<(u64, u64, u64)> {
+    let aligned_at = at.next_multiple_of(align);
+    let prefix = aligned_at.checked_sub(at)?;
+    let total = prefix.checked_add(len)?;
+    if n < total {
+        return None;
+    }
+    Some((aligned_at, prefix, n - total))
+}
 
 /// A heap's size, and the largest buffer cut from one (larger ones are
 /// committed, as before).
@@ -321,6 +379,11 @@ fn retire_uploads(heaps: Vec<Heap>) {
 /// releases it before. Only misses serialize, and only within the same kind.
 #[track_caller]
 fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
+    take_aligned(device, kind, len, STEP)
+}
+
+#[track_caller]
+fn take_aligned(device: &ID3D12Device, kind: Kind, len: u64, align: u64) -> Option<(ID3D12Heap, usize, u64)> {
     let one = crate::perf_flags::heap_grow_one();
     let mut growth = None;
     loop {
@@ -332,20 +395,26 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             .enumerate()
             .filter_map(|(i, h)| {
                 let h = h.as_ref()?;
-                let (&at, &n) = h.free.iter().find(|&(_, &n)| n >= len)?;
-                Some((h.free_bytes, i, at, n))
+                let (&at, &(aligned_at, prefix, suffix)) = h
+                    .free
+                    .iter()
+                    .find_map(|(at, &n)| fit_aligned(*at, n, len, align).map(|fit| (at, fit)))?;
+                Some((h.free_bytes, i, at, aligned_at, prefix, suffix))
             })
             .min_by_key(|&(free, ..)| free);
-        if let Some((_, i, at, n)) = fullest
+        if let Some((_, i, at, aligned_at, prefix, suffix)) = fullest
             && let Some(h) = pool.heaps[i].as_mut()
         {
             h.free.remove(&at);
-            if n > len {
-                h.free.insert(at + len, n - len);
+            if prefix > 0 {
+                h.free.insert(at, prefix);
+            }
+            if suffix > 0 {
+                h.free.insert(aligned_at + len, suffix);
             }
             h.free_bytes -= len;
             h.empty_since = None;
-            let result = (h.heap.clone(), i, at);
+            let result = (h.heap.clone(), i, aligned_at);
             let ahead = one && kind == Kind::Upload && len >= MOST / 2 && needs_room(pool);
             drop(pools);
             if ahead {
@@ -581,6 +650,23 @@ mod tests {
         assert!(SMALL_CARD_HEAP >= 2 * MOST);
         assert_eq!(SMALL_CARD_HEAP % STEP, 0);
     }
+
+    #[test]
+    fn fit_aligned_splits_prefix_and_suffix_cleanly() {
+        assert_eq!(fit_aligned(4096, 131_072, 65_536, 65_536), Some((65_536, 61_440, 4096)));
+        assert_eq!(fit_aligned(0, 4096, 4096, 4096), Some((0, 0, 0)));
+        assert_eq!(fit_aligned(4096, 65_536, 65_536, 65_536), None);
+    }
+
+    #[test]
+    fn tight_alignment_skips_cross_adapter_and_rt_as() {
+        assert!(can_use_tight_alignment(D3D12_RESOURCE_FLAG_NONE));
+        assert!(can_use_tight_alignment(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS));
+        assert!(!can_use_tight_alignment(D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER));
+        assert!(!can_use_tight_alignment(
+            D3D12_RESOURCE_FLAG_RAYTRACING_ACCELERATION_STRUCTURE
+        ));
+    }
 }
 
 /// The piece a placed buffer lies in, given back when the host destroys the
@@ -658,37 +744,81 @@ pub(crate) fn buffer(
     state: D3D12_RESOURCE_STATES,
     flags: D3D12_RESOURCE_FLAGS,
 ) -> Option<ID3D12Resource> {
-    let len = size.max(1).next_multiple_of(STEP);
-    if len > MOST {
-        return None;
+    let normal_len = size.max(1).next_multiple_of(STEP);
+    let mut len = normal_len;
+    let mut selected: Option<(ID3D12Resource, usize, u64)> = None;
+
+    if tight_alignment_tier(device) >= 1 && can_use_tight_alignment(flags) {
+        let tight_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: size.max(1),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: flags | D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT,
+            ..Default::default()
+        };
+        // SAFETY: queries host allocation size/alignment for a valid buffer desc.
+        let info = unsafe { device.GetResourceAllocationInfo(0, &[tight_desc]) };
+        if info.SizeInBytes != u64::MAX && info.SizeInBytes > 0 && info.Alignment.is_power_of_two() {
+            let align = info.Alignment.max(TIGHT_STEP);
+            let tight_len = info.SizeInBytes.max(size.max(1)).next_multiple_of(align);
+            if tight_len < normal_len
+                && tight_len <= MOST
+                && let Some((heap, number, at)) = take_aligned(device, kind, tight_len, align)
+            {
+                let mut made: Option<ID3D12Resource> = None;
+                // SAFETY: a heap of ours and an aligned piece nothing else lies in.
+                let placed = unsafe { device.CreatePlacedResource(&heap, at, &tight_desc, state, None, &mut made) };
+                if let Some(buf) = placed.as_ref().ok().and(made) {
+                    TIGHT_SAVED_BYTES.fetch_add(normal_len - tight_len, Ordering::Relaxed);
+                    len = tight_len;
+                    selected = Some((buf, number, at));
+                } else {
+                    give(kind, number, at, tight_len);
+                }
+            }
+        }
     }
-    let (heap, number, at) = take(device, kind, len)?;
-    let desc = D3D12_RESOURCE_DESC {
-        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-        Width: size.max(1),
-        Height: 1,
-        DepthOrArraySize: 1,
-        MipLevels: 1,
-        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-        Flags: flags,
-        ..Default::default()
-    };
-    let mut made: Option<ID3D12Resource> = None;
-    // SAFETY: a heap of ours and a piece of it nothing else lies in.
-    let placed = unsafe { device.CreatePlacedResource(&heap, at, &desc, state, None, &mut made) };
-    let Some(buffer) = placed.as_ref().ok().and(made) else {
-        give(kind, number, at, len);
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| {
-            tracing::warn!(
-                error = ?placed.err(),
-                size,
-                kind = kind as usize,
-                "a buffer could not be placed in a heap of ours: committed instead (said once)"
-            );
-        });
-        return None;
+
+    let (buffer, number, at) = match selected {
+        Some(hit) => hit,
+        None => {
+            if normal_len > MOST {
+                return None;
+            }
+            let (heap, number, at) = take(device, kind, normal_len)?;
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: size.max(1),
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: flags,
+                ..Default::default()
+            };
+            let mut made: Option<ID3D12Resource> = None;
+            // SAFETY: a heap of ours and a piece of it nothing else lies in.
+            let placed = unsafe { device.CreatePlacedResource(&heap, at, &desc, state, None, &mut made) };
+            let Some(buffer) = placed.as_ref().ok().and(made) else {
+                give(kind, number, at, normal_len);
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::warn!(
+                        error = ?placed.err(),
+                        size,
+                        kind = kind as usize,
+                        "a buffer could not be placed in a heap of ours: committed instead (said once)"
+                    );
+                });
+                return None;
+            };
+            (buffer, number, at)
+        }
     };
     let piece = Box::into_raw(Box::new(Piece {
         methods: &METHODS,

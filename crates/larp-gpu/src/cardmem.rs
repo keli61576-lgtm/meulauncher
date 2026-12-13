@@ -469,6 +469,7 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64) {
         copies_taken_mb = mb(crate::shadow::taken_copies()[1]),
         copies_pc_mb = mb(a.pools[crate::hostmem::Pool::Copies as usize][crate::hostmem::Place::Pc as usize]),
         bind_pc_mb = mb(a.pools[crate::hostmem::Pool::Bind as usize][crate::hostmem::Place::Pc as usize]),
+        tight_saved_mb = crate::heaps::tight_saved_mb(),
         // (Each host pipeline's code lies in the card's memory in no pool:
         // what the driver holds grows with them.)
         pipelines = { let [made, loaded, ..] = crate::pipeline::host_counts(); made + loaded },

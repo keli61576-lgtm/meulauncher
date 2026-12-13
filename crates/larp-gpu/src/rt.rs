@@ -1884,9 +1884,9 @@ struct Shown {
 /// and what it shows (`None`: a null view, made before [`Ready`]).
 #[derive(Default)]
 struct Slots {
-    by_handle: HashMap<u64, (u64, Option<Shown>)>,
+    by_handle: crate::host::FastMap<u64, (u64, Option<Shown>)>,
     /// By title address, the newest top level whose build has finished: what a slot shows.
-    built: HashMap<u64, Shown>,
+    built: crate::host::FastMap<u64, Shown>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -3930,7 +3930,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
 /// different pool allocations. The diagnostic count uses an atomic add.
 #[derive(Default)]
 struct InstanceBatch {
-    arrays: std::collections::HashSet<u64>,
+    arrays: crate::host::FastSet<u64>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -4895,12 +4895,12 @@ struct Made {
 }
 
 #[cfg(feature = "diagnostics")]
-static MADE: Mutex<Option<HashMap<u64, Made>>> = Mutex::new(None);
+static MADE: Mutex<Option<crate::host::FastMap<u64, Made>>> = Mutex::new(None);
 /// Title addresses whose structure ended with its memory ([`released`]) and where none was
 /// made since ([`put`]): an instance that names one ([`count_instances`]) is the title naming a
 /// prebuilt structure after its resource's memory was taken back.
 #[cfg(feature = "diagnostics")]
-static ENDED: Mutex<Option<HashMap<u64, ()>>> = Mutex::new(None);
+static ENDED: Mutex<Option<crate::host::FastMap<u64, ()>>> = Mutex::new(None);
 /// Top levels by title address: the instance descriptions as each of their last
 /// [`KEPT_BUILDS`] builds read them, the last first. A top level is built every frame from
 /// another instance list, so a sample's instance is looked for by its ID among these. The
@@ -4908,12 +4908,12 @@ static ENDED: Mutex<Option<HashMap<u64, ()>>> = Mutex::new(None);
 /// whole report interval back: about 65 frames in one run (a report every 5 s at 13 frames a
 /// second), one build of a top level a frame.
 #[cfg(feature = "diagnostics")]
-static TOPS: Mutex<Option<HashMap<u64, std::collections::VecDeque<Arc<Vec<[u32; 16]>>>>>> = Mutex::new(None);
+static TOPS: Mutex<Option<crate::host::FastMap<u64, std::collections::VecDeque<Arc<Vec<[u32; 16]>>>>>> = Mutex::new(None);
 #[cfg(feature = "diagnostics")]
 const KEPT_BUILDS: usize = 192;
 /// The top level last bound to each (program, structure view).
 #[cfg(feature = "diagnostics")]
-static BOUND_TOPS: Mutex<Option<HashMap<(usize, u32), u64>>> = Mutex::new(None);
+static BOUND_TOPS: Mutex<Option<crate::host::FastMap<(usize, u32), u64>>> = Mutex::new(None);
 
 /// Opaque bits of rehydrated leaves, by [`leaf_flags`]:
 /// structures read, their leaves, leaves whose opaque bit is set, leaves opaque whose geometry
@@ -5037,8 +5037,8 @@ fn leaf_flags(job: &Job, desc: u64, cpu: u64, i: u64) {
 
 /// `f` on one of the maps above (taken after [`map`]'s lock where both are held).
 #[cfg(feature = "diagnostics")]
-fn with<K, V, R>(m: &Mutex<Option<HashMap<K, V>>>, f: impl FnOnce(&mut HashMap<K, V>) -> R) -> R {
-    f(m.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new))
+fn with<K, V, R>(m: &Mutex<Option<crate::host::FastMap<K, V>>>, f: impl FnOnce(&mut crate::host::FastMap<K, V>) -> R) -> R {
+    f(m.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default))
 }
 
 /// The samples of the committed hits of site `n` (ordinal, a site with a candidate body; `k`
@@ -5708,6 +5708,18 @@ pub(crate) fn report(frames: f64) {
             per(C_POST_OTHER_TYPE),
             walks,
         );
+        if c[C_CALL_BUILDS] > 0 || c[C_COMPACTED] > 0 || c[C_COMPACT_UNFLAGGED] > 0 {
+            tracing::info!(
+                builds = c[C_CALL_BUILDS],
+                compacted = c[C_COMPACTED],
+                from_mb = format_args!("{:.1}", mb(C_COMPACTED_FROM)),
+                to_mb = format_args!("{:.1}", mb(C_COMPACTED_TO)),
+                unflagged = c[C_COMPACT_UNFLAGGED],
+                unread = c[C_COMPACT_UNREAD],
+                post_unflagged = c[C_POST_UNFLAGGED],
+                "rt compaction summary"
+            );
+        }
     }
     {
         let zero: Vec<String> = Refusal::ALL

@@ -18,6 +18,10 @@ of this script.
 Builds only the portable package and removes any previous installer from dist.
 .PARAMETER AllowDirty
 Packages a checkout with uncommitted changes, including untracked files (test builds only).
+.PARAMETER PgoGenerate
+Builds an instrumented apex-core executable (-C profile-generate) to collect runtime PGO data.
+.PARAMETER PgoUse
+Path to a merged LLVM .profdata file used to optimize apex-core (-C profile-use). Defaults automatically to pgo\apex-core.profdata if present.
 .EXAMPLE
 .\scripts\build-release.ps1 -TargetDir F:\DevCaches\vodka-fat
 #>
@@ -27,6 +31,8 @@ param(
     [switch]$SkipBuild,
     [switch]$SkipInstaller,
     [switch]$AllowDirty,
+    [switch]$PgoGenerate,
+    [string]$PgoUse = '',
     [switch]$Help
 )
 
@@ -209,10 +215,37 @@ if ($SkipBuild) {
     Invoke-Build $launcherDir @{ COREPACK_ENABLE_AUTO_PIN = '0' } { & $pnpm[0] @pnpmArgs run build }
 
     # vodka.exe: fat LTO and one codegen unit, as the published builds are.
+    if ($PgoGenerate -and $PgoUse) {
+        throw '-PgoGenerate and -PgoUse cannot be used together.'
+    }
+    $rustFlagArgs = [System.Collections.Generic.List[string]]::new()
+    $rustFlagArgs.Add('-C')
+    $rustFlagArgs.Add('target-cpu=x86-64-v3')
+    $defaultProfdata = Join-Path $repo 'pgo\apex-core.profdata'
+    if ($PgoGenerate) {
+        Write-Host 'PGO: building instrumented apex-core (-C profile-generate)'
+        $rustFlagArgs.Add('-C')
+        $rustFlagArgs.Add('profile-generate')
+    } elseif ($PgoUse) {
+        $resolvedPgo = (Resolve-Path -LiteralPath $PgoUse).Path
+        Write-Host "PGO: optimizing apex-core with $resolvedPgo"
+        $rustFlagArgs.Add('-C')
+        $rustFlagArgs.Add("profile-use=$resolvedPgo")
+        $rustFlagArgs.Add('-C')
+        $rustFlagArgs.Add('llvm-args=-pgo-warn-missing-function')
+    } elseif (Test-Path -LiteralPath $defaultProfdata -PathType Leaf) {
+        $resolvedPgo = (Resolve-Path -LiteralPath $defaultProfdata).Path
+        Write-Host "PGO: auto-optimizing apex-core with $resolvedPgo"
+        $rustFlagArgs.Add('-C')
+        $rustFlagArgs.Add("profile-use=$resolvedPgo")
+        $rustFlagArgs.Add('-C')
+        $rustFlagArgs.Add('llvm-args=-pgo-warn-missing-function')
+    }
+    $encodedRustFlags = ($rustFlagArgs -join ([char]0x1f))
     Invoke-Build $repo @{
         DXC = $dxc
-        RUSTFLAGS = '-C target-cpu=x86-64-v3'
-        CARGO_ENCODED_RUSTFLAGS = $null
+        RUSTFLAGS = $null
+        CARGO_ENCODED_RUSTFLAGS = $encodedRustFlags
         CARGO_TARGET_DIR = $TargetDir
         CARGO_PROFILE_RELEASE_LTO = 'fat'
         CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '1'
