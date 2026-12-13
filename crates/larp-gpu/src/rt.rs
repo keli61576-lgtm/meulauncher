@@ -95,7 +95,7 @@
 //! reads them (a build, a structure copy, the passes that write a copy of positions or an
 //! instance array).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 

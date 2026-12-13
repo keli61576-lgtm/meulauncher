@@ -395,7 +395,7 @@ fn take_aligned(device: &ID3D12Device, kind: Kind, len: u64, align: u64) -> Opti
             .enumerate()
             .filter_map(|(i, h)| {
                 let h = h.as_ref()?;
-                let (&at, &(aligned_at, prefix, suffix)) = h
+                let (&at, (aligned_at, prefix, suffix)) = h
                     .free
                     .iter()
                     .find_map(|(at, &n)| fit_aligned(*at, n, len, align).map(|fit| (at, fit)))?;
