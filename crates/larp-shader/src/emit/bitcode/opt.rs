@@ -12692,6 +12692,148 @@ mod pr3145_tests {
         let exec_and = m.bin(inner, Bin::And, b, sel_or);
         let exec_final = m.bin(inner, Bin::And, a, exec_and);
         let out = m.select(inner, exec_final, x, k0);
+        let _w = m.call(inner, writes, vec![out, k0]);
+        m.terminate(inner, Term::Ret);
+
+        m.optimise(ALL);
+
+        let writes_arg = m.blocks[inner]
+            .body
+            .iter()
+            .rev()
+            .find_map(|&id| match &m.insts[id as usize].op {
+                Op::Call(_, args) => Some(args[0]),
+                _ => None,
+            })
+            .unwrap();
+        let V::Inst(si) = writes_arg else { panic!("expected select") };
+        assert!(
+            matches!(m.insts[si as usize].op, Op::Select(c, t, f) if c == flag && t == x && f == k0),
+            "expected select and or-pair chain to collapse directly to `flag`"
+        );
+    }
+
+    #[test]
+    fn reconvergent_divergent_branch_in_loop_preserves_uniform_counter_phi() {
+        let Kit {
+            mut m,
+            b: entry,
+            reads,
+            writes,
+            ..
+        } = kit();
+        let i1t = m.int(1);
+        let i32t = m.int(32);
+        let k0 = m.i32(0);
+        let k1 = m.i32(1);
+
+        let start = m.emit_dx_op(entry, "waveActiveOp.i32", Attr::NoUnwind, i32t, 119, &[k0]);
+        let limit = m.emit_dx_op(entry, "waveActiveOp.i32", Attr::NoUnwind, i32t, 119, &[k1]);
+        let hdr = m.new_block();
+        let body = m.new_block();
+        let arm_t = m.new_block();
+        let arm_f = m.new_block();
+        let latch = m.new_block();
+        let exit = m.new_block();
+        m.terminate(entry, Term::Br(hdr));
+
+        let idx = m.phi(hdr, i32t);
+        let rlf = m.emit_dx_op(hdr, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[idx]);
+        let helper = m.emit_dx_op(hdr, "isHelperLane.i1", Attr::ReadNone, i1t, 221, &[]);
+        let uni_idx = m.select(hdr, helper, idx, rlf);
+        let next = m.bin(hdr, Bin::Add, uni_idx, k1);
+        let more = m.cmp(hdr, pred::IULT, uni_idx, limit);
+        m.terminate(hdr, Term::CondBr(more, body, exit));
+
+        // Divergent if/else diamond inside loop that reconverges cleanly at `latch`.
+        let lane_val = m.call(body, reads, vec![uni_idx, k0]);
+        let div_cond = m.cmp(body, pred::EQ, lane_val, k0);
+        m.terminate(body, Term::CondBr(div_cond, arm_t, arm_f));
+        let _wt = m.call(arm_t, writes, vec![uni_idx, k0]);
+        m.terminate(arm_t, Term::Br(latch));
+        let _wf = m.call(arm_f, writes, vec![uni_idx, k1]);
+        m.terminate(arm_f, Term::Br(latch));
+        m.terminate(latch, Term::Br(hdr));
+
+        m.set_phi(idx, vec![(start, entry), (next, latch)]);
+        m.terminate(exit, Term::Ret);
+
+        m.optimise(ALL);
+
+        for b in [entry, hdr, body, arm_t, arm_f, latch, exit] {
+            for &id in &m.blocks[b].body {
+                if let Op::Call(f, _) = &m.insts[id as usize].op {
+                    let name = &m.funcs[*f as usize].name;
+                    assert!(
+                        !name.starts_with("dx.op.waveReadLaneFirst"),
+                        "uniform loop counter Phi with reconvergent inner branch should fold {name}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn divergent_cbuffer_load_keeps_wave_read_lane_first() {
+        let Kit {
+            mut m,
+            b: entry,
+            writes,
+            ..
+        } = kit();
+        let i32t = m.int(32);
+        let cbuf_ty = m.named_struct("dx.types.CBufRet.i32", vec![i32t; 4]);
+        let h_ty = m.named_struct("dx.types.Handle", vec![i32t]);
+        let k0 = m.i32(0);
+        let bfalse = m.bool(false);
+
+        let tid = m.emit_dx_op(entry, "threadId.i32", Attr::ReadNone, i32t, 93, &[k0]);
+        let h = m.emit_dx_op(entry, "createHandleFromHeap", Attr::ReadNone, h_ty, 218, &[k0, bfalse, bfalse]);
+        let cb = m.emit_dx_op(entry, "cbufferLoadLegacy.i32", Attr::ReadOnly, cbuf_ty, 59, &[h, tid]);
+        let w0 = m.extract(entry, cb, 0);
+        let rlf = m.emit_dx_op(entry, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[w0]);
+        let _w = m.call(entry, writes, vec![rlf, k0]);
+        m.terminate(entry, Term::Ret);
+
+        m.optimise(ALL);
+        let has_rlf = m.blocks[entry]
+            .body
+            .iter()
+            .any(|&id| m.wave_rlf_arg(V::Inst(id)).is_some());
+        assert!(has_rlf, "divergent cbufferLoadLegacy row must not fold waveReadLaneFirst");
+    }
+
+    #[test]
+    fn fixed_reuses_reads_across_blocks_only_without_buffer_stores() {
+        for has_store in [false, true] {
+            let Diamond {
+                k: Kit { mut m, b, reads, writes, .. },
+                x,
+                y,
+                other,
+                join,
+                ..
+            } = diamond();
+            let i32t = m.int(32);
+            let fty = m.func_ty(i32t, vec![i32t, i32t]);
+            let store_out = m.function("dx.op.storeOutput.i32", fty, Some(Attr::NoUnwind), false);
+            let first = m.call(b, reads, vec![x, y]);
+            if has_store {
+                m.call(other, writes, vec![x, y]);
+            }
+            let second = m.call(join, reads, vec![x, y]);
+            m.call(join, store_out, vec![first, second]);
+            m.optimise(FIXED);
+            let out_args = m.blocks[join]
+                .body
+                .iter()
+                .find_map(|&i| match &m.insts[i as usize].op {
+                    Op::Call(g, args) if m.funcs[*g as usize].name == "dx.op.storeOutput.i32" => {
+                        Some(args.clone())
+                    }
+                    _ => None,
+                })
+                .unwrap();
             assert_eq!(out_args, vec![first, if has_store { second } else { first }]);
         }
     }
