@@ -591,12 +591,12 @@ impl Recording {
                         };
                         self.done.store(true, Release);
                         drop(inner);
+                        if wake {
+                            self.moved.notify_all();
+                        }
                         give_back(kept);
                         if !refs.is_empty() {
                             release_refs(refs);
-                        }
-                        if wake {
-                            self.moved.notify_all();
                         }
                         let Some(next_chunk) = next_chunk else {
                             return;
@@ -698,7 +698,7 @@ fn resolve_boost_priority(asked: Option<&str>, effective_threads: usize) -> bool
     match asked.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
         Some("0" | "normal" | "off" | "false" | "no") => false,
         Some("1" | "above_normal" | "high" | "on" | "true" | "yes") => true,
-        _ => effective_threads > 12,
+        _ => effective_threads >= 8,
     }
 }
 
@@ -727,8 +727,8 @@ fn start() {
             if fast_cores {
                 crate::host::frame_thread();
             }
+            crate::host::disable_thread_power_throttling();
             if boost_prio {
-                crate::host::disable_thread_power_throttling();
                 // SAFETY: plain call on our own translator thread.
                 unsafe {
                     use windows::Win32::System::Threading::{
@@ -1941,10 +1941,11 @@ mod upload_tests {
         assert_eq!(default_translator_threads(12), 6);
         assert_eq!(default_translator_threads(16), 8);
 
-        assert!(!resolve_boost_priority(None, 8));
-        assert!(!resolve_boost_priority(None, 12));
+        assert!(!resolve_boost_priority(None, 4));
+        assert!(resolve_boost_priority(None, 8));
+        assert!(resolve_boost_priority(None, 12));
         assert!(resolve_boost_priority(None, 16));
-        assert!(resolve_boost_priority(Some("1"), 8));
+        assert!(resolve_boost_priority(Some("1"), 4));
         assert!(!resolve_boost_priority(Some("0"), 16));
     }
 }

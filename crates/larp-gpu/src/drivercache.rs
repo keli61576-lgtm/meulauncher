@@ -7,6 +7,10 @@ use std::time::{Duration, Instant};
 const LOOKS: u32 = 5;
 /// Interval between long-session RAM pressure checks after the initial startup looks.
 const MAINTENANCE_INTERVAL_SECS: u64 = 180;
+/// Maximum backoff interval when repeated maintenance passes reclaim negligible RAM.
+const MAX_MAINTENANCE_INTERVAL_SECS: u64 = 720;
+/// Minimum reclaimed physical RAM (64 MiB) required to treat a maintenance pass as productive.
+const MIN_RECLAIM_BYTES: u64 = 64 << 20;
 /// Free physical RAM floor (2.5 GiB): below this, re-trim NVIDIA DXCache views
 /// that the driver has faulted back into the working set during long sessions.
 const LOW_PHYS_RAM_FLOOR_BYTES: u64 = 2560 << 20;
@@ -15,6 +19,21 @@ const PAGE: usize = 4096;
 
 fn needs_maintenance_retrim(avail_phys_bytes: Option<u64>, floor_bytes: u64) -> bool {
     avail_phys_bytes.is_some_and(|avail| avail < floor_bytes)
+}
+
+fn next_maintenance_interval(
+    current_secs: u64,
+    avail_before: Option<u64>,
+    avail_after: Option<u64>,
+) -> u64 {
+    let gained = avail_after
+        .zip(avail_before)
+        .map_or(0, |(after, before)| after.saturating_sub(before));
+    if gained >= MIN_RECLAIM_BYTES {
+        MAINTENANCE_INTERVAL_SECS
+    } else {
+        current_secs.saturating_mul(2).min(MAX_MAINTENANCE_INTERVAL_SECS)
+    }
 }
 
 /// Seconds between looks and whether views are taken out; `None` off.
@@ -126,10 +145,12 @@ fn run(every: u64, trim: bool) {
         return;
     }
     let mut pass = 0u64;
+    let mut interval_secs = MAINTENANCE_INTERVAL_SECS;
     loop {
-        std::thread::sleep(Duration::from_secs(MAINTENANCE_INTERVAL_SECS));
+        std::thread::sleep(Duration::from_secs(interval_secs));
         let avail_phys = crate::host::available_physical_ram();
         if !needs_maintenance_retrim(avail_phys, LOW_PHYS_RAM_FLOOR_BYTES) {
+            interval_secs = MAINTENANCE_INTERVAL_SECS;
             continue;
         }
         pass += 1;
@@ -141,10 +162,11 @@ fn run(every: u64, trim: bool) {
             skipped += take_out(view);
         }
         let avail_after = crate::host::available_physical_ram();
+        interval_secs = next_maintenance_interval(interval_secs, avail_phys, avail_after);
         let mb = |b: u64| b >> 20;
         tracing::info!(
             "driver shader cache (LARP_DRIVER_CACHE_TRIM), low-RAM maintenance pass {pass}: {} views of {} MB re-trimmed \
-             (avail_phys {} MB -> {} MB, floor {} MB); pieces skipped {} (must be 0); {} ms",
+             (avail_phys {} MB -> {} MB, floor {} MB); pieces skipped {} (must be 0); {} ms; next {interval_secs} s",
             views.len(),
             mb(mapped),
             mb(avail_phys.unwrap_or(0)),
@@ -379,5 +401,18 @@ mod tests {
         assert!(!needs_maintenance_retrim(Some(2560 << 20), LOW_PHYS_RAM_FLOOR_BYTES));
         assert!(!needs_maintenance_retrim(Some(4096 << 20), LOW_PHYS_RAM_FLOOR_BYTES));
         assert!(!needs_maintenance_retrim(None, LOW_PHYS_RAM_FLOOR_BYTES));
+    }
+
+    #[test]
+    fn maintenance_interval_backs_off_when_reclaim_is_small() {
+        let mut interval = MAINTENANCE_INTERVAL_SECS;
+        interval = next_maintenance_interval(interval, Some(1346 << 20), Some(1228 << 20));
+        assert_eq!(interval, 360);
+        interval = next_maintenance_interval(interval, Some(1300 << 20), Some(1310 << 20));
+        assert_eq!(interval, 720);
+        interval = next_maintenance_interval(interval, None, None);
+        assert_eq!(interval, 720);
+        interval = next_maintenance_interval(interval, Some(758 << 20), Some(1302 << 20));
+        assert_eq!(interval, MAINTENANCE_INTERVAL_SECS);
     }
 }
