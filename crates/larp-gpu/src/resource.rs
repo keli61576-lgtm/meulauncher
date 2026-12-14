@@ -1584,21 +1584,6 @@ pub(crate) fn host_waits(this: This) -> bool {
         && r.host.made.get().is_none()
 }
 
-/// Whether `this` is a depth-with-UAV texture whose colour twin is not
-/// made yet (and may still be; twins are created on first UAV use, unless
-/// the texture was created directly in `LAYOUT_UNORDERED_ACCESS`).
-pub(crate) fn twin_waits(this: This) -> bool {
-    if this.is_null() {
-        return false;
-    }
-    let r = resource(this);
-    r.desc.dimension != BUFFER
-        && r.desc.flags & 6 == 6
-        && r.host.layout != crate::barriers::LAYOUT_UNORDERED_ACCESS
-        && !r.host.refused.load(std::sync::atomic::Ordering::Relaxed)
-        && r.host.twin.get().is_none()
-}
-
 /// The host copy of title texture `this`: made now if it is not there and
 /// `make` says so. `None` for buffers and for textures the host refuses.
 fn hosted_copy(this: This, make: bool) -> Option<std::sync::Arc<HostTexture>> {
@@ -1692,7 +1677,7 @@ fn existing_twin_for(r: &Resource) -> Option<std::sync::Arc<Twin>> {
     r.host.twin.get().and_then(|t| t.clone())
 }
 
-fn ensure_twin_for(this: This, r: &Resource, host: &HostTexture) -> Option<std::sync::Arc<Twin>> {
+fn ensure_twin_for(r: &Resource, host: &HostTexture) -> Option<std::sync::Arc<Twin>> {
     const DEPTH_AND_UNORDERED: u32 = 6;
     if r.desc.dimension == BUFFER || r.desc.flags & DEPTH_AND_UNORDERED != DEPTH_AND_UNORDERED {
         return None;
@@ -1701,19 +1686,7 @@ fn ensure_twin_for(this: This, r: &Resource, host: &HostTexture) -> Option<std::
         return t.clone();
     }
     let _guard = r.host.make_lock.lock().unwrap_or_else(|e| e.into_inner());
-    let mut made_now = false;
-    let twin = r
-        .host
-        .twin
-        .get_or_init(|| {
-            made_now = true;
-            twin_texture(&r.desc, &host.texture)
-        })
-        .clone();
-    if made_now && twin.is_some() {
-        crate::descriptor::texture_made(this as usize);
-    }
-    twin
+    r.host.twin.get_or_init(|| twin_texture(&r.desc, &host.texture)).clone()
 }
 
 /// The host side of title texture `this`: made now if it is not there and
@@ -2264,7 +2237,7 @@ pub(crate) fn host_side_with_twin(this: This) -> Option<Made> {
         return None;
     }
     let host = hosted_copy(this, true)?;
-    let twin = ensure_twin_for(this, resource(this), &host);
+    let twin = ensure_twin_for(resource(this), &host);
     Some((host, twin))
 }
 
@@ -2275,7 +2248,7 @@ pub(crate) fn ensure_twin(this: This) -> Option<std::sync::Arc<Twin>> {
         return None;
     }
     let host = hosted_copy(this, true)?;
-    ensure_twin_for(this, resource(this), &host)
+    ensure_twin_for(resource(this), &host)
 }
 
 /// Whether the host wrote texture `this` by a copy or resolve

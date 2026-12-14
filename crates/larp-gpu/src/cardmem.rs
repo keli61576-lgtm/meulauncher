@@ -584,11 +584,6 @@ const UPSCALER_ROOM: u64 = 512 << 20;
 /// fast VRAM.
 const FOUR_GB_UNDER: u64 = 45 * (1 << 30) / 10;
 
-/// Whether the active card budget is in the 4 GB class (under [`FOUR_GB_UNDER`]).
-pub(crate) fn four_gb_budget() -> bool {
-    figures().is_some_and(|f| f.budget < FOUR_GB_UNDER)
-}
-
 /// The use the copies placed on the card may bring the card's to: four
 /// fifths of the budget (or half on 4 GB cards under [`FOUR_GB_UNDER`]), less
 /// [`UPSCALER_ROOM`] on a card under [`SHARE_UNDER`] with Ray Reconstruction

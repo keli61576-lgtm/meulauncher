@@ -1036,40 +1036,19 @@ impl View {
         }
     }
 
-    /// The texture object the view waits on and whether it waits specifically
-    /// for a depth-with-UAV colour twin (`for_twin = true`) rather than its
-    /// initial host copy: a slot written with such a view is left null until
-    /// that resource (or twin) is actually used.
-    fn waiting_texture(&self) -> Option<(usize, bool)> {
+    /// The texture object the view is of, if that texture has no host copy
+    /// yet (`crate::resource::host_waits`): a slot written with such a
+    /// view is left null until the texture is first used.
+    fn waiting_texture(&self) -> Option<usize> {
         match *self {
-            View::Shader(r, _) if crate::resource::host_waits(r as This) => Some((r, false)),
-            View::Unordered(r, _, _) => unordered_wait_state(
-                crate::resource::host_waits(r as This),
-                crate::resource::twin_waits(r as This),
-            )
-            .map(|for_twin| (r, for_twin)),
+            View::Shader(r, _) | View::Unordered(r, _, _)
+                if crate::resource::host_waits(r as This) =>
+            {
+                Some(r)
+            }
             _ => None,
         }
     }
-}
-
-/// Whether an unordered view waits (`None` = ready now, `Some(false)` = waits for host copy,
-/// `Some(true)` = host copy exists, waits for lazy colour twin).
-fn unordered_wait_state(host_waits: bool, twin_waits: bool) -> Option<bool> {
-    if host_waits {
-        Some(false)
-    } else if twin_waits {
-        Some(true)
-    } else {
-        None
-    }
-}
-
-/// Whether a waiting descriptor slot drained in [`make_waiting`] should still
-/// be mirrored now (`true`) or requeued to keep waiting for its lazy colour
-/// twin (`false`).
-fn should_mirror_waiting(is_unordered: bool, twin_waits: bool) -> bool {
-    !(is_unordered && twin_waits)
 }
 
 /// Title slots (their handles) written with a view of a texture object
@@ -1157,9 +1136,8 @@ pub(crate) fn texture_made(resource: usize) {
 }
 
 /// The slot at `handle` was written with a view of texture `resource`,
-/// which has no host copy (or no lazy colour twin yet when `for_twin` is
-/// true): it waits for it.
-fn wait_for(resource: usize, handle: u64, for_twin: bool) {
+/// which has no host copy: it waits for one.
+fn wait_for(resource: usize, handle: u64) {
     /// A texture with more slots waiting than this is in use for all we
     /// know (its views are being copied about): its host copy is made.
     const MOST: usize = 64;
@@ -1169,13 +1147,9 @@ fn wait_for(resource: usize, handle: u64, for_twin: bool) {
         if !slots.contains(&handle) {
             slots.push(handle);
         }
-        !for_twin && slots.len() > MOST
+        slots.len() > MOST
     };
-    if for_twin {
-        if !crate::resource::twin_waits(resource as This) {
-            texture_made(resource);
-        }
-    } else if many {
+    if many {
         // Makes it, and notes it made.
         let _ = crate::resource::host_copy(resource as This);
     } else if !crate::resource::host_waits(resource as This) {
@@ -1185,9 +1159,9 @@ fn wait_for(resource: usize, handle: u64, for_twin: bool) {
     }
 }
 
-/// Makes the host slots that waited for a texture's host copy (or lazy twin),
-/// for the textures made since the last call. Called before a submission runs,
-/// by the thread that submits: a slot is read when a list runs.
+/// Makes the host slots that waited for a texture's host copy, for the
+/// textures made since the last call. Called before a submission runs, by
+/// the thread that submits: a slot is read when a list runs.
 pub(crate) fn make_waiting() {
     // The copies a drain left to this submission ([`stated_late`]), first:
     // each making notes its texture made, for the slots below.
@@ -1210,19 +1184,11 @@ pub(crate) fn make_waiting() {
             let Some((heap, index)) = shader_slot(handle) else {
                 continue;
             };
-            let (same, is_unordered) = match view(handle) {
-                Some(View::Shader(r, _)) => (r == resource, false),
-                Some(View::Unordered(r, _, _)) => (r == resource, true),
-                _ => (false, false),
+            let same = match view(handle) {
+                Some(View::Shader(r, _) | View::Unordered(r, _, _)) => r == resource,
+                _ => false,
             };
-            if !same {
-                continue;
-            }
-            if !should_mirror_waiting(is_unordered, crate::resource::twin_waits(resource as This)) {
-                wait_for(resource, handle, true);
-                continue;
-            }
-            if let Some(Some(host)) = heap.host.get() {
+            if same && let Some(Some(host)) = heap.host.get() {
                 host.mirror(index, handle, true);
             }
         }
@@ -2078,18 +2044,5 @@ mod placed_view_tests {
         assert!(kept(&v, 1) && !kept(&v, 3) && kept(&v, 4));
         v.entry_kept(view(5), 2);
         assert!(!kept(&v, 1) && kept(&v, 4) && kept(&v, 5));
-    }
-
-    #[test]
-    fn unordered_views_wait_lazily_on_host_and_then_twin() {
-        assert_eq!(unordered_wait_state(true, true), Some(false));
-        assert_eq!(unordered_wait_state(true, false), Some(false));
-        assert_eq!(unordered_wait_state(false, true), Some(true));
-        assert_eq!(unordered_wait_state(false, false), None);
-
-        assert!(should_mirror_waiting(false, true));
-        assert!(should_mirror_waiting(false, false));
-        assert!(!should_mirror_waiting(true, true));
-        assert!(should_mirror_waiting(true, false));
     }
 }

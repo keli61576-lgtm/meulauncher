@@ -2026,10 +2026,7 @@ impl HostHeap {
             // waits and the next submission makes copy and slot
             // (`super::stated_late`).
             let waiting = if for_draw { None } else { view.waiting_texture() };
-            let waiting = waiting.filter(|&(texture, for_twin)| {
-                if for_twin {
-                    return true;
-                }
+            let waiting = waiting.filter(|&texture| {
                 let object = texture as crate::object::This;
                 if !crate::resource::title_fills(object) || !crate::texevents::object_told(object) {
                     return true;
@@ -2042,14 +2039,14 @@ impl HostHeap {
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 by == By::Drain
             });
-            if let Some((texture, for_twin)) = waiting {
-                super::wait_for(texture, handle, for_twin);
+            if let Some(texture) = waiting {
+                super::wait_for(texture, handle);
                 // A statement recorded between the question above and the
                 // slot's waiting found no slot to make the copy for
                 // (`crate::texevents` `feed`): asked again now that the
                 // slot waits, and the next submission makes the copy.
                 let object = texture as crate::object::This;
-                if !for_twin && by != By::Drain && crate::resource::title_fills(object) && crate::texevents::object_told(object) {
+                if by != By::Drain && crate::resource::title_fills(object) && crate::texevents::object_told(object) {
                     super::stated_late(texture);
                 }
             }

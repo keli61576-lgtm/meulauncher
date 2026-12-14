@@ -2400,10 +2400,6 @@ impl Shadow {
             }
             buffer
         });
-        // When card VRAM is past its placement cap, spill non-aliased GPU-owned
-        // copies into shared L0 system memory (`WRITE_BACK` + `L0`) while still
-        // sharing 4 MiB slabs and tight alignment.
-        let on_pc = pooled.is_none() && !crate::cardmem::may_place(size);
         // Else placed with other copies (`crate::ownedslab`), zeroed as a
         // committed buffer is. Try 4 KiB tight alignment first when supported
         // so small GPU-owned copies pack up to 16x denser in the 4 MiB slabs.
@@ -2429,7 +2425,7 @@ impl Shadow {
                     let align = info.Alignment.max(crate::heaps::TIGHT_STEP);
                     let tight_size = info.SizeInBytes.max(len.max(1)).next_multiple_of(align);
                     if tight_size < size
-                        && let Some((heap, offset, placed)) = crate::ownedslab::place_aligned_in(tight_size, align, on_pc)
+                        && let Some((heap, offset, placed)) = crate::ownedslab::place_aligned(tight_size, align)
                         && let Some(buffer) = h
                             .owned_title_buffer_tight(tight_size, (&heap, offset))
                             .filter(|buffer| crate::poolheap::hold(buffer, &heap))
@@ -2440,7 +2436,7 @@ impl Shadow {
                     }
                 }
             }
-            let (heap, offset, placed) = crate::ownedslab::place_in(size, on_pc)?;
+            let (heap, offset, placed) = crate::ownedslab::place(size)?;
             let buffer = h
                 .owned_title_buffer(size, Some((&heap, offset)))
                 .filter(|buffer| crate::poolheap::hold(buffer, &heap))?;
@@ -2449,14 +2445,7 @@ impl Shadow {
         });
         let buffer = match pooled {
             Some(buffer) => buffer,
-            None => {
-                let h = host()?;
-                if on_pc {
-                    h.owned_title_buffer_on_pc(size)?
-                } else {
-                    h.owned_title_buffer(size, None)?
-                }
-            }
+            None => host()?.owned_title_buffer(size, None)?,
         };
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}, the GPU's"));
         // SAFETY: a live buffer.

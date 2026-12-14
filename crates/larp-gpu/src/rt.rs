@@ -110,45 +110,23 @@ use crate::host::{HostList, host, transition};
 use crate::sparse::{Class, Span, Sparse};
 
 /// The pool's size, `LARP_RT_POSITIONS_MB` (MiB, 1 to 4095: a pool offset is a dword),
-/// default [`POOL_PC_MB`] when placed in PC system memory or [`POOL_MB`] in card VRAM.
-/// The triangles alive are not known before a run counts them; the report says the pool's most used.
-fn pool_bytes(on_pc: bool) -> u64 {
+/// default [`POOL_MB`]. The triangles alive are not known before a run counts them; the report
+/// says the pool's most used.
+fn pool_bytes() -> u64 {
     if off() {
         return 1 << 20;
     }
-    let default_mb = if on_pc { POOL_PC_MB } else { POOL_MB };
     let mb = std::env::var("LARP_RT_POSITIONS_MB")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|&mb| (1..4096).contains(&mb))
-        .unwrap_or(default_mb);
+        .unwrap_or(POOL_MB);
     mb << 20
 }
 
-/// [`pool_bytes`] by default in card VRAM. Not measured: the triangles alive (a copy is 36 bytes a
+/// [`pool_bytes`] by default. Not measured: the triangles alive (a copy is 36 bytes a
 /// triangle). Host structures were 144.1 MB in one run and 229.4 MB in another.
 const POOL_MB: u64 = 512;
-/// [`pool_bytes`] by default when placed in L0 PC system memory on 4 GB-class GPUs.
-const POOL_PC_MB: u64 = 256;
-/// Threshold below which dedicated video memory is treated as a 4 GB-class card.
-const FOUR_GB_ADAPTER_UNDER: u64 = 5 << 30;
-
-fn positions_on_pc_from(env: Option<&str>, adapter_memory: u64, four_gb_budget: bool) -> bool {
-    if let Some(raw) = env.map(str::trim).filter(|s| !s.is_empty()) {
-        if raw == "1" || raw.eq_ignore_ascii_case("on") || raw.eq_ignore_ascii_case("true") {
-            return true;
-        }
-        if raw == "0" || raw.eq_ignore_ascii_case("off") || raw.eq_ignore_ascii_case("false") {
-            return false;
-        }
-    }
-    (adapter_memory > 0 && adapter_memory < FOUR_GB_ADAPTER_UNDER) || four_gb_budget
-}
-
-fn positions_on_pc(host: &crate::host::Host) -> bool {
-    let env = std::env::var("LARP_RT_POSITIONS_ON_PC").ok();
-    positions_on_pc_from(env.as_deref(), host.adapter_memory(), crate::cardmem::four_gb_budget())
-}
 
 /// The pool's chunk where it is a reserved buffer ([`Sparse`]): its ranges are taken first fit
 /// ([`Runs`]), so what is in use lies low, and a chunk of several tiles is mapped in one go.
@@ -290,22 +268,16 @@ fn make_ready() -> Option<Ready> {
     let device = host.device.cast::<ID3D12Device5>().ok()?;
     let decode = pass(&host.device, "packed indices", DECODE, &DECODE_ROOT)?;
     let positions = pass(&host.device, "quantised positions", POSITIONS, &POSITIONS_ROOT)?;
-    let on_pc = !off() && positions_on_pc(host);
-    let size = pool_bytes(on_pc);
-    let Some(copies) = make_copies(host, size, on_pc) else {
+    let size = pool_bytes();
+    let Some(copies) = make_copies(&host.device, size) else {
         tracing::warn!(
             mb = size >> 20,
-            on_pc,
             "host ray tracing: the positions' pool or passes could not be made (its size: LARP_RT_POSITIONS_MB)"
         );
         return None;
     };
     if !off() {
-        tracing::info!(
-            mb = size >> 20,
-            on_pc,
-            "host ray tracing: on, the triangles' positions are copied into a pool"
-        );
+        tracing::info!(mb = size >> 20, "host ray tracing: on, the triangles' positions are copied into a pool");
     }
     let dwords = COUNTS_DWORDS;
     let (counts, data) = host.shared_buffer(crate::hostmem::Pool::RayTracing, u64::from(dwords) * 4)?;
@@ -336,29 +308,11 @@ fn make_ready() -> Option<Ready> {
 /// pool is a reserved buffer ([`Sparse`], chunks of [`POOL_CHUNK`]): a run uses what its
 /// triangles need of it, and its offsets stay where they are. Where one cannot be made it is
 /// made whole.
-fn make_copies(host: &crate::host::Host, size: u64, on_pc: bool) -> Option<Copies> {
-    let device = &host.device;
+fn make_copies(device: &ID3D12Device, size: u64) -> Option<Copies> {
     let triangles = pass(device, "triangle positions", TRIANGLES, &TRIANGLES_ROOT)?;
     let copy = pass(device, "copies of positions", COPY, &COPY_ROOT)?;
     let instances = pass(device, "instances with their copies", INSTANCES, &INSTANCES_ROOT)?;
     const WHAT: &str = "ray tracing positions' pool";
-    if !off() && on_pc {
-        if let Some(pool) = host.pc_uav_buffer(crate::hostmem::Pool::RayTracing, size) {
-            crate::sparse::whole(Class::Positions);
-            crate::host::name(&pool, || "host ray tracing: the positions' pool (PC)".into());
-            // SAFETY: a live buffer.
-            let gpu = unsafe { pool.GetGPUVirtualAddress() };
-            *ranges() = Some(Pool::new(size, None));
-            return Some(Copies { _pool: pool, gpu, triangles, copy, instances });
-        }
-        static WARNED: OnceLock<()> = OnceLock::new();
-        WARNED.get_or_init(|| {
-            tracing::warn!(
-                mb = size >> 20,
-                "host ray tracing: PC L0 positions pool refused, falling back to card VRAM"
-            );
-        });
-    }
     let sparse = if off() {
         None
     } else {
@@ -6389,18 +6343,5 @@ mod triangles_shader_tests {
         let tlas_sig_11 = geom_signature(true, 11, &[]);
         assert!(update_compatible((true, true, 0x01, tlas_sig_10), true, 0x21, tlas_sig_10));
         assert!(!update_compatible((true, true, 0x01, tlas_sig_10), true, 0x21, tlas_sig_11));
-    }
-
-    #[test]
-    fn positions_pool_uses_pc_ram_on_four_gb_cards_or_when_forced() {
-        let four_gb = 4u64 << 30;
-        let eight_gb = 8u64 << 30;
-        assert!(positions_on_pc_from(None, four_gb, false));
-        assert!(!positions_on_pc_from(None, eight_gb, false));
-        assert!(positions_on_pc_from(None, eight_gb, true));
-        assert!(positions_on_pc_from(None, 0, true));
-        assert!(!positions_on_pc_from(None, 0, false));
-        assert!(positions_on_pc_from(Some("1"), eight_gb, false));
-        assert!(!positions_on_pc_from(Some("0"), four_gb, true));
     }
 }
