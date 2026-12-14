@@ -6,7 +6,6 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs::OpenOptions;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -64,12 +63,22 @@ static VTX_MISS: AtomicU64 = AtomicU64::new(0);
 static IDX_HIT: AtomicU64 = AtomicU64::new(0);
 static IDX_MISS: AtomicU64 = AtomicU64::new(0);
 
-#[derive(Default)]
 struct AccumState {
     frames: f64,
     op_calls: [u64; MAX_OPS],
     op_ns: [u64; MAX_OPS],
     header_written: bool,
+}
+
+impl Default for AccumState {
+    fn default() -> Self {
+        Self {
+            frames: 0.0,
+            op_calls: [0; MAX_OPS],
+            op_ns: [0; MAX_OPS],
+            header_written: false,
+        }
+    }
 }
 
 static ACCUM: OnceLock<Mutex<AccumState>> = OnceLock::new();
@@ -225,7 +234,7 @@ pub(crate) fn append_mem_summary(line: &str) {
 
 fn append_line(path: &Path, line: &str) {
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
-        let _ = writeln!(f, "{line}");
+        let _ = std::io::Write::write_all(&mut f, format!("{line}\n").as_bytes());
     }
 }
 
@@ -366,7 +375,7 @@ pub(crate) fn report(frames: f64, draws: f64) {
         (prep_targets as f64 / 1e3) / frames,
     );
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&draw_path) {
-        let _ = f.write_all(draw_out.as_bytes());
+        let _ = std::io::Write::write_all(&mut f, draw_out.as_bytes());
     }
 
     // 3. Snapshot live VRAM allocations (top 200 individual + grouped by shape on Card & PC).
