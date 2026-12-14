@@ -23,20 +23,23 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
+use std::ops::Deref;
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::FromRawHandle;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 use larp_formats::bcpack::{self, Tables};
 use larp_gpu::mips::Destination;
 
+mod inflate_cache;
+mod scratch;
 mod stats;
 mod store;
 
+use scratch::Scratch;
 use stats::{Phase, Served, Stamp};
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL, E_PENDING};
@@ -269,12 +272,16 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 // Files.
 
+static NEXT_FILE_GEN: AtomicU64 = AtomicU64::new(1);
+
 struct File {
     file: std::fs::File,
     /// Per-worker reopened handles so concurrent `seek_read` calls don't
     /// serialize on Windows' kernel `FILE_OBJECT` lock (#3951, ~4x faster).
     readers: Mutex<Vec<std::fs::File>>,
     no_readers: AtomicBool,
+    /// Process-unique file generation for the short-lived zlib inflate cache.
+    generation: u64,
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
@@ -286,6 +293,7 @@ impl File {
             file,
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(false),
+            generation: NEXT_FILE_GEN.fetch_add(1, Ordering::Relaxed),
             id,
         }
     }
@@ -1214,7 +1222,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
                 if !bounce {
                     return read_into(request, out).map(|()| size);
                 }
-                let mut data = vec![0; size];
+                let mut data = Scratch::read(size).map_err(|_| E_OUTOFMEMORY)?;
                 read_into(request, &mut data)?;
                 out.copy_from_slice(&data);
                 Ok(size)
@@ -1222,6 +1230,27 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         })
         .map(|()| Served::Plain)
         .map_err(|hr| fail(hr, "copying"));
+    }
+    let zlib_cache_key = (bc == 0 && (options & ZLIB) != 0)
+        .then(|| file_generation(request))
+        .flatten()
+        .map(|file_gen| inflate_cache::Key {
+            file_gen,
+            offset: request.offset,
+            source_size: request.source_size,
+            dest_size: request.destination_size,
+        });
+    if let Some(key) = zlib_cache_key
+        && let Some(cached) = stats::timed(Phase::Store, || inflate_cache::get(key))
+    {
+        let n = cached.len().min(size);
+        stats::timed(Phase::Write, || {
+            into_destination(request, into, n, |out| {
+                out[..n].copy_from_slice(&cached[..n]);
+                Ok(n)
+            })
+        })?;
+        return Ok(Served::Stored);
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
     // The store: a BCPack request from a file it holds is written from
@@ -1251,6 +1280,9 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
     stats::timed(Phase::Write, || {
         into_destination(request, into, size, |out| {
             let n = unpack(request, bc, tables, &source, out)?;
+            if let Some(key) = zlib_cache_key {
+                inflate_cache::put(key, &out[..n]);
+            }
             if let Some(wanted) = &wanted {
                 kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
             }
@@ -1269,6 +1301,15 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
     Ok(Served::Decoded)
 }
 
+/// Process-unique file generation for a request's file (`None` for a memory source).
+fn file_generation(request: &Request) -> Option<u64> {
+    if request.options & MEMORY_SOURCE != 0 {
+        return None;
+    }
+    // SAFETY: a file object we created; the title keeps it open until completion.
+    Some(unsafe { &*request.source.cast::<Instance<File>>() }.state.generation)
+}
+
 /// The store's name for a request's file (none for a memory source).
 fn file_id(request: &Request) -> Option<&store::FileId> {
     if request.options & MEMORY_SOURCE != 0 {
@@ -1282,15 +1323,31 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
         .as_ref()
 }
 
+enum SourceBytes {
+    Borrowed(&'static [u8]),
+    Buffered(Scratch),
+}
+
+impl Deref for SourceBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            SourceBytes::Borrowed(bytes) => bytes,
+            SourceBytes::Buffered(scratch) => scratch,
+        }
+    }
+}
+
 /// A compressed request's source as the last stage takes it: read, and
 /// with zlib before BCPack (the console's order) inflated.
-fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRESULT> {
+fn unpacked_source(request: &Request, bc: u8) -> Result<SourceBytes, HRESULT> {
     let source = read_source(request).map_err(|hr| fail(request, hr, "reading the source"))?;
     if bc != 0 && request.options & ZLIB != 0 {
-        let mut packed = vec![0; request.intermediate_size as usize];
+        let mut packed = Scratch::intermediate(request.intermediate_size as usize).map_err(|_| E_OUTOFMEMORY)?;
         let n = inflate(&source, &mut packed).map_err(|hr| fail(request, hr, "zlib"))?;
         packed.truncate(n);
-        return Ok(Cow::Owned(packed));
+        return Ok(SourceBytes::Buffered(packed));
     }
     Ok(source)
 }
@@ -1427,18 +1484,18 @@ fn load_bcpack_tables() -> Result<Tables, String> {
 }
 
 /// A compressed request's source: borrowed from memory, or read from the
-/// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
+/// file into thread-local scratch storage.
+fn read_source(request: &Request) -> Result<SourceBytes, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: read the source");
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
-        return Ok(Cow::Borrowed(bytes));
+        return Ok(SourceBytes::Borrowed(bytes));
     }
-    let mut bytes = vec![0; size];
+    let mut bytes = Scratch::read(size).map_err(|_| E_OUTOFMEMORY)?;
     read_into(request, &mut bytes)?;
-    Ok(Cow::Owned(bytes))
+    Ok(SourceBytes::Buffered(bytes))
 }
 
 /// Fills `out` (the source size) from the request's file or memory.

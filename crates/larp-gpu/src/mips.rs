@@ -2972,7 +2972,7 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
                 // SAFETY: the upload memory's mapping holds each footprint, and
                 // `buffer` keeps it mapped through the read; the detiling wrote
                 // it before it was noted, and nothing writes it after.
-                let bytes = unsafe { tight(base as *const u8, &at, plan.rows, plan.row_bytes) };
+                let bytes = unsafe { tight_from_upload(base as *const u8, &at, plan.rows, plan.row_bytes) };
                 drop(buffer);
                 add(IMAGES_UPLOAD, 1);
                 return Some(plan.image(bytes));
@@ -3128,6 +3128,108 @@ unsafe fn tight(base: *const u8, parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRI
         }
     }
     out
+}
+
+/// [`tight`] for upload memory, which the CPU maps write-combined: plain
+/// loads there are not cached and go a few bytes at a time (megabytes of
+/// rows took tens of milliseconds), so the rows are read with streaming
+/// loads (`movntdqa`), 64 bytes at a time, where the CPU has them.
+///
+/// # Safety
+/// `base` holds every footprint, and nothing writes them during the read.
+unsafe fn tight_from_upload(
+    base: *const u8,
+    parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
+    rows: u32,
+    row_bytes: u32,
+) -> Vec<u8> {
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("sse4.1") {
+        let (rows, row_bytes) = (rows as usize, row_bytes as usize);
+        let total = parts.iter().map(|(_, f)| f.Footprint.Depth as usize * rows * row_bytes).sum();
+        let mut out = vec![0u8; total];
+        let mut at = 0;
+        for (_, f) in parts {
+            let pitch = f.Footprint.RowPitch as usize;
+            for row in 0..f.Footprint.Depth as usize * rows {
+                // SAFETY: the caller's for the source; `out` has `total`
+                // bytes, the rows' sum, and SSE4.1 was checked for.
+                unsafe { stream_read(out.as_mut_ptr().add(at), base.add(f.Offset as usize + row * pitch), row_bytes) };
+                at += row_bytes;
+            }
+        }
+        return out;
+    }
+    // SAFETY: the caller's.
+    unsafe { tight(base, parts, rows, row_bytes) }
+}
+
+/// Copies `len` bytes from `from`, in write-combined memory, to `to`: the
+/// bytes up to a 16-byte boundary of `from` and those after the last one
+/// plainly, the rest with streaming loads.
+///
+/// # Safety
+/// `from` and `to` hold `len` bytes each and do not overlap.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
+unsafe fn stream_read(to: *mut u8, from: *const u8, len: usize) {
+    use std::arch::x86_64::{__m128i, _mm_storeu_si128, _mm_stream_load_si128};
+    let head = from.align_offset(16).min(len);
+    // SAFETY: the caller's, for every copy and load below: each stays in `len`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(from, to, head);
+        let mut at = head;
+        while at + 64 <= len {
+            let src = from.add(at) as *const __m128i;
+            let (a, b, c, d) = (
+                _mm_stream_load_si128(src),
+                _mm_stream_load_si128(src.add(1)),
+                _mm_stream_load_si128(src.add(2)),
+                _mm_stream_load_si128(src.add(3)),
+            );
+            let dst = to.add(at) as *mut __m128i;
+            _mm_storeu_si128(dst, a);
+            _mm_storeu_si128(dst.add(1), b);
+            _mm_storeu_si128(dst.add(2), c);
+            _mm_storeu_si128(dst.add(3), d);
+            at += 64;
+        }
+        while at + 16 <= len {
+            _mm_storeu_si128(to.add(at) as *mut __m128i, _mm_stream_load_si128(from.add(at) as *const __m128i));
+            at += 16;
+        }
+        std::ptr::copy_nonoverlapping(from.add(at), to.add(at), len - at);
+    }
+}
+
+#[cfg(test)]
+mod upload_read_tests {
+    use super::*;
+
+    fn part(offset: u64, depth: u32, pitch: u32) -> (u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT) {
+        let mut f = D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: offset, ..Default::default() };
+        f.Footprint.Depth = depth;
+        f.Footprint.RowPitch = pitch;
+        (0, f)
+    }
+
+    #[test]
+    fn rows_read_from_upload_memory_are_the_rows_read_plainly() {
+        let source: Vec<u8> = (0..64 * 1024u32).map(|n| (n.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+        for row_bytes in [1u32, 15, 16, 17, 63, 64, 65, 200, 1000] {
+            for offset in [0u64, 3, 16, 77] {
+                let parts = [part(offset, 1, 1024), part(offset + 8192, 2, 1040)];
+                // SAFETY: every footprint lies in `source`.
+                let (plain, streamed) = unsafe {
+                    (
+                        tight(source.as_ptr(), &parts, 8, row_bytes),
+                        tight_from_upload(source.as_ptr(), &parts, 8, row_bytes),
+                    )
+                };
+                assert_eq!(streamed, plain, "row_bytes={row_bytes} offset={offset}");
+            }
+        }
+    }
 }
 
 /// At the end of a place on this thread (`crate::streamed::placed`, with

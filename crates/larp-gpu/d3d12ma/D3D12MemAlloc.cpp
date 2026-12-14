@@ -4880,8 +4880,14 @@ bool BlockMetadata_TLSF::CreateAllocationRequest(
     else
         sizeForNextList += smallSizeStep;
 
-    UINT32 nextListIndex = 0;
-    UINT32 prevListIndex = 0;
+    // Clancy: both start past the last list, not at list 0. FindFreeBlock leaves an
+    // index alone when no list from its size up has a free block; the full search
+    // below then starts from the end and walks nothing, where from 0 it walked every
+    // free block of the heap, all of them too small (a full heap refused each
+    // placement only after that walk). Every list that may hold a block of
+    // allocSize is checked before it, so the result is the same.
+    UINT32 nextListIndex = m_ListsCount;
+    UINT32 prevListIndex = m_ListsCount;
     Block* nextListBlock = NULL;
     Block* prevListBlock = NULL;
 
@@ -4996,7 +5002,7 @@ bool BlockMetadata_TLSF::CreateAllocationRequest(
     // with the same result. In a pool of many heaps with fragmented free space every heap that could
     // not take a texture walked every free block it has, 15 ms a frame in a trace.
     UINT32 searchEnd = m_ListsCount;
-    if (g_LarpTlsfNarrowSearch.load(std::memory_order_relaxed))
+    if (nextListIndex < m_ListsCount && g_LarpTlsfNarrowSearch.load(std::memory_order_relaxed))
     {
         const UINT32 lowest = GetListIndex(allocSize);
         if (nextListIndex + 1 < lowest)

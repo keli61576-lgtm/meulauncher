@@ -2712,6 +2712,9 @@ impl Drop for Resource {
                 }
             }
         }
+        // The views of it first: their kept views hold its host copy, which
+        // then goes with the lists that hold it alone.
+        crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
         let made = self.host.made.take();
         let twin = self.host.twin.take().flatten();
         #[cfg(feature = "diagnostics")]
@@ -2746,7 +2749,6 @@ impl Drop for Resource {
             crate::poolheap::gone(std::ptr::from_ref::<Resource>(self) as usize, at as usize);
         }
         crate::texture::forget(std::ptr::from_ref::<Resource>(self) as usize);
-        crate::descriptor::forget(std::ptr::from_ref::<Resource>(self) as usize);
         crate::copyback::buffers::forget(std::ptr::from_ref::<Resource>(self) as usize);
         if self.desc.dimension == BUFFER {
             crate::shadow::unregister(

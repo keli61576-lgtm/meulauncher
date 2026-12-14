@@ -4744,7 +4744,7 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
 #[track_caller]
 pub(crate) fn find_with_span(address: u64, len: u64) -> Option<(Arc<Shadow>, u64, u64, u64)> {
     let end = address.checked_add(len.max(1))?;
-    if crate::pieces::holds(address, len) {
+    if crate::pieces::meets(address, end) {
         return crate::pieces::answer(address)
             .map(|s| (s, address, address.saturating_add(1), end));
     }
@@ -4799,8 +4799,12 @@ pub(crate) fn find_with_span(address: u64, len: u64) -> Option<(Arc<Shadow>, u64
 #[track_caller]
 pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
     let end = address.checked_add(len.max(1))?;
-    // A piece's address (`crate::pieces`): its buffer's host copy object.
-    if crate::pieces::holds(address, len) {
+    // A piece's address (`crate::pieces`): its buffer's host copy object. An
+    // ask that starts below the pieces' range and runs into it has no answer:
+    // the range is only reserved, and a window of title memory made over it
+    // would read pages that are not there. (An ask longer than its piece is
+    // answered; its askers cut views to `Shadow::left`.)
+    if crate::pieces::meets(address, end) {
         return crate::pieces::answer(address).map(Found::Shared);
     }
     // An address of the streaming allocator's arena reaching the card with

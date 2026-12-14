@@ -177,6 +177,35 @@ pub fn holds(at: u64, len: u64) -> bool {
     at.wrapping_sub(base) < size
 }
 
+/// Whether `[start, end)` meets the pieces' address range (`start < end`).
+#[inline]
+pub(crate) fn meets(start: u64, end: u64) -> bool {
+    meets_range(start, end, RANGE[0].load(Relaxed), RANGE[1].load(Relaxed))
+}
+
+fn meets_range(start: u64, end: u64, base: u64, size: u64) -> bool {
+    size != 0 && start < end && end > base && start < base.saturating_add(size)
+}
+
+#[cfg(test)]
+mod meets_tests {
+    use super::meets_range;
+
+    #[test]
+    fn an_ask_meets_the_pieces_range_when_any_of_its_bytes_is_in_it() {
+        let (base, size) = (0x7000_0000, 0x1_0000);
+        assert!(meets_range(base, base + 1, base, size));
+        assert!(meets_range(base + size - 1, base + size + 8, base, size));
+        // Below it, running into it: met; ending at its first byte: not.
+        assert!(meets_range(base - 0x40, base + 1, base, size));
+        assert!(!meets_range(base - 0x40, base, base, size));
+        // Past it, empty, or no range at all: not.
+        assert!(!meets_range(base + size, base + size + 1, base, size));
+        assert!(!meets_range(base + 2, base + 2, base, size));
+        assert!(!meets_range(base, base + 1, base, 0));
+    }
+}
+
 /// The classes of buffer objects a piece is counted by: the vtables of a
 /// buffer placed in a streamed resource (`gbuf_place_from_resource`) and of
 /// a vertex buffer (`gbuf_vertex_buffer_create`; in the arena, a vertex
