@@ -1088,12 +1088,6 @@ macro_rules! plain {
             }
             true
         }
-        fn plain_name(op: u64) -> Option<&'static str> {
-            match op {
-                $(n if n == Plain::$op as u64 => Some(stringify!($op)),)*
-                _ => None,
-            }
-        }
     };
 }
 
@@ -1154,34 +1148,6 @@ const TABLE: u64 = after(17);
 const ROOT_VIEW: u64 = after(18);
 // after(19) .. after(21): UAV clears and discards, recorded where the list has them (not in this line:
 // its list table leaves those methods unimplemented, so they are not written down).
-
-pub(super) fn op_name(op: u64) -> &'static str {
-    if let Some(name) = plain_name(op) {
-        return name;
-    }
-    match op {
-        RESET => "RESET",
-        CLOSE => "CLOSE",
-        UPLOAD => "UPLOAD",
-        BARRIER => "BARRIER",
-        BARRIER_GROUPS => "BARRIER_GROUPS",
-        VIEWPORTS => "VIEWPORTS",
-        SCISSORS => "SCISSORS",
-        BLEND_FACTOR => "BLEND_FACTOR",
-        HEAPS => "HEAPS",
-        COMPUTE_CONSTANTS => "COMPUTE_CONSTANTS",
-        GRAPHICS_CONSTANTS => "GRAPHICS_CONSTANTS",
-        INDEX_BUFFER => "INDEX_BUFFER",
-        VERTEX_BUFFERS => "VERTEX_BUFFERS",
-        TARGETS => "TARGETS",
-        CLEAR_RTV => "CLEAR_RTV",
-        CLEAR_DSV => "CLEAR_DSV",
-        COPY_TEXTURE => "COPY_TEXTURE",
-        TABLE => "TABLE",
-        ROOT_VIEW => "ROOT_VIEW",
-        _ => "UNKNOWN",
-    }
-}
 
 /// The bytes of `count` things at `items` (none if null).
 fn bytes_of<'a, T>(items: *const T, count: usize) -> &'a [u8] {
@@ -1552,7 +1518,6 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
         if calls % 64 == 0 {
             skip = abandoned.load(Acquire);
         }
-        let _xray_op = crate::engine_xray::OpTimer::start(op as usize);
         if op == UPLOAD {
             // SAFETY: made by `allocate_upload`, named once.
             let Upload(block, place, size) = *unsafe { Box::from_raw(w[0] as *mut Upload) };

@@ -950,7 +950,7 @@ pub(crate) fn report() {
     let mut last_stage: Vec<(String, f64)> = last_stage.into_iter().collect();
     last_stage.sort_by(|a, b| b.1.total_cmp(&a.1));
     let draws: Vec<String> = last_stage.iter().take(30).map(|(name, ms)| format!("{name} {ms:.3}")).collect();
-    let line = format!(
+    tracing::info!(
         "the card's time by what ran (LARP_CARD_TIMES), per frame over {frames:.0} frames: graphics queue {:.2} ms in {} kinds, compute \
          queue {:.2} ms in {} kinds, {:.1} marks not taken (list full); the heaviest as ms a frame (stretches a \
          frame, the longest stretch in ms): {}; the draws of all pipelines by their last stage's program (the pixel \
@@ -964,19 +964,15 @@ pub(crate) fn report() {
         last_stage.len(),
         draws.join("; ")
     );
-    crate::engine_xray::append_gpu_passes(&line);
-    tracing::info!("{line}");
     crate::framewaits::report(frames);
     crate::tablefill::report(frames);
     crate::descriptor::stage::ways::report(frames);
     if !stood.is_empty() {
-        let stood_line = format!(
+        tracing::info!(
             "the time submissions stood sent and not begun (LARP_CARD_TIMES), per frame over {frames:.0} frames, by the \
              waits put on their queue ahead of them: {}",
             stood.join("; ")
         );
-        crate::engine_xray::append_gpu_passes(&stood_line);
-        tracing::info!("{stood_line}");
     }
 }
 

@@ -3637,32 +3637,13 @@ impl State {
             once!("rectangle pipeline: drawn with another topology");
         }
         let p = self.quad_pipeline(p);
-        if crate::engine_xray::enabled() {
-            let t0 = std::time::Instant::now();
-            if !self.bind(list, p, false) {
-                crate::engine_xray::record_prepare(t0.elapsed().as_nanos() as u64, 0, 0);
-                return false;
-            }
-            let bind_ns = t0.elapsed().as_nanos() as u64;
-            let t1 = std::time::Instant::now();
-            if !self.input_buffers(list, p.slots, indexed) {
-                crate::engine_xray::record_prepare(bind_ns, t1.elapsed().as_nanos() as u64, 0);
-                return false;
-            }
-            let input_ns = t1.elapsed().as_nanos() as u64;
-            let t2 = std::time::Instant::now();
-            self.targets_used(list);
-            let targets_ns = t2.elapsed().as_nanos() as u64;
-            crate::engine_xray::record_prepare(bind_ns, input_ns, targets_ns);
-        } else {
-            if !self.bind(list, p, false) {
-                return false;
-            }
-            if !self.input_buffers(list, p.slots, indexed) {
-                return false;
-            }
-            self.targets_used(list);
+        if !self.bind(list, p, false) {
+            return false;
         }
+        if !self.input_buffers(list, p.slots, indexed) {
+            return false;
+        }
+        self.targets_used(list);
         #[cfg(feature = "diagnostics")]
         {
             use std::hash::{Hash, Hasher};
@@ -3699,9 +3680,6 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         INPUT_SETS[usize::from(vertex_stands && index_stands)].fetch_add(1, Ordering::Relaxed);
-        if crate::engine_xray::enabled() {
-            crate::engine_xray::record_input_cache(vertex_stands, indexed, index_stands);
-        }
         if !vertex_stands {
             self.input_vertex = None;
             self.input_copies.retain(|c| c.0);

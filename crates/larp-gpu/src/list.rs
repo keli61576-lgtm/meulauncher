@@ -2953,10 +2953,6 @@ static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 
 mod thin;
 
-pub(crate) fn thin_op_name(op: u64) -> &'static str {
-    thin::op_name(op)
-}
-
 /// Whether list calls are written down and translated by threads of ours
 /// (`LARP_DEFER_LISTS=1`/`auto`).
 pub(crate) fn thin_on() -> bool {
