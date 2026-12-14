@@ -30,8 +30,9 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_PROPERTIES,
-    D3D12_HEAP_TYPE_DEFAULT, ID3D12Heap,
+    D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+    D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_CUSTOM, D3D12_HEAP_TYPE_DEFAULT, D3D12_MEMORY_POOL_L0,
+    ID3D12Heap,
 };
 
 /// The bytes of a heap (4 MiB cuts straggler pinning by 4x vs 16 MiB slabs).
@@ -52,6 +53,11 @@ struct Counts {
 }
 
 static COUNTS: Counts = Counts {
+    live: AtomicU64::new(0),
+    kept: AtomicU64::new(0),
+};
+
+static PC_COUNTS: Counts = Counts {
     live: AtomicU64::new(0),
     kept: AtomicU64::new(0),
 };
@@ -185,7 +191,28 @@ static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
     now: None,
 });
 
-/// Largest copy placed inside [`place`] / [`place_aligned`].
+static PC_SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
+    counts: &PC_COUNTS,
+    now: None,
+});
+
+fn heap_properties(on_pc: bool) -> D3D12_HEAP_PROPERTIES {
+    if on_pc {
+        D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+            ..Default::default()
+        }
+    } else {
+        D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        }
+    }
+}
+
+/// Largest copy placed inside [`place_in`] / [`place_aligned_in`].
 pub(crate) fn largest() -> u64 {
     LARGEST
 }
@@ -193,29 +220,40 @@ pub(crate) fn largest() -> u64 {
 /// A heap and an offset in it, never placed before, for a buffer of
 /// `size` bytes, and the place to keep with the copy; `None` for a copy to
 /// commit on its own.
+#[allow(dead_code)]
 pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
-    SLABS
+    place_in(size, false)
+}
+
+/// Like [`place`], placing in PC system memory (`WRITE_BACK` + `L0`) when `on_pc` is true.
+pub(crate) fn place_in(size: u64, on_pc: bool) -> Option<(ID3D12Heap, u64, Placed)> {
+    let slabs = if on_pc { &PC_SLABS } else { &SLABS };
+    slabs
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .place(size, make)
+        .place(size, || make(on_pc))
 }
 
 /// Like [`place`], with `align` (`>= 4096`) for tight-aligned GPU-owned copies.
+#[allow(dead_code)]
 pub(crate) fn place_aligned(size: u64, align: u64) -> Option<(ID3D12Heap, u64, Placed)> {
-    SLABS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .place_aligned(size, align, make)
+    place_aligned_in(size, align, false)
 }
 
-fn make() -> Option<ID3D12Heap> {
+/// Like [`place_aligned`], placing in PC system memory (`WRITE_BACK` + `L0`) when `on_pc` is true.
+pub(crate) fn place_aligned_in(size: u64, align: u64, on_pc: bool) -> Option<(ID3D12Heap, u64, Placed)> {
+    let slabs = if on_pc { &PC_SLABS } else { &SLABS };
+    slabs
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .place_aligned(size, align, || make(on_pc))
+}
+
+fn make(on_pc: bool) -> Option<ID3D12Heap> {
     let host = crate::host::host()?;
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: HEAP,
-        Properties: D3D12_HEAP_PROPERTIES {
-            Type: D3D12_HEAP_TYPE_DEFAULT,
-            ..Default::default()
-        },
+        Properties: heap_properties(on_pc),
         Alignment: 0,
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     };
@@ -223,17 +261,32 @@ fn make() -> Option<ID3D12Heap> {
     // SAFETY: plain creation.
     let made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
     let Some(heap) = made.as_ref().ok().and(heap) else {
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| {
-            tracing::warn!(error = ?made.err(), "host copies: no heap to place them in: each is made on its own (said once)")
-        });
+        if on_pc {
+            static SAID_PC: std::sync::Once = std::sync::Once::new();
+            SAID_PC.call_once(|| {
+                tracing::warn!(error = ?made.err(), "host copies: no PC heap to place them in: falling back (said once)")
+            });
+        } else {
+            static SAID_CARD: std::sync::Once = std::sync::Once::new();
+            SAID_CARD.call_once(|| {
+                tracing::warn!(error = ?made.err(), "host copies: no heap to place them in: each is made on its own (said once)")
+            });
+        }
         return None;
     };
     crate::hostmem::heap(crate::hostmem::Pool::Copies, &heap);
-    crate::host::name(&heap, || "host copies of memory the GPU owns".to_owned());
+    crate::host::name(&heap, || {
+        if on_pc {
+            "host copies of memory the GPU owns (PC)".to_owned()
+        } else {
+            "host copies of memory the GPU owns".to_owned()
+        }
+    });
+    let counts = if on_pc { &PC_COUNTS } else { &COUNTS };
     tracing::debug!(
-        live_mb = COUNTS.live.load(Relaxed) >> 20,
-        kept_mb = (COUNTS.kept.load(Relaxed) + HEAP) >> 20,
+        on_pc,
+        live_mb = counts.live.load(Relaxed) >> 20,
+        kept_mb = (counts.kept.load(Relaxed) + HEAP) >> 20,
         "host copies: a heap made for copies of memory the GPU owns"
     );
     Some(heap)
@@ -378,6 +431,18 @@ mod tests {
         assert!(
             placed > 0 && committed > 0,
             "placed {placed} committed {committed}"
+        );
+    }
+
+    #[test]
+    fn slab_heap_properties_classify_card_and_pc_places() {
+        assert_eq!(
+            crate::hostmem::place_of(&heap_properties(false)),
+            crate::hostmem::Place::Card
+        );
+        assert_eq!(
+            crate::hostmem::place_of(&heap_properties(true)),
+            crate::hostmem::Place::Pc
         );
     }
 }

@@ -15661,6 +15661,54 @@ impl Host {
         }
     }
 
+    /// A committed unmapped UAV buffer in system memory (`WRITE_BACK` + `L0`),
+    /// counted in `pool` (`crate::hostmem`), starting in `COMMON`.
+    #[track_caller]
+    pub(crate) fn pc_uav_buffer(&self, pool: Pool, size: u64) -> Option<ID3D12Resource> {
+        crate::made::at("shared buffer", size);
+        MADE[2].fetch_add(1, Ordering::Relaxed);
+        MADE[3].fetch_add(size, Ordering::Relaxed);
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: size.max(1),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation of a committed L0 UAV buffer.
+        let made = unsafe {
+            self.device.CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut buffer,
+            )
+        };
+        match made {
+            Ok(()) => buffer.inspect(|b| {
+                crate::hostmem::committed(pool, &heap, b);
+                note_buffer("shared uav", b, size);
+            }),
+            Err(e) => {
+                tracing::warn!(error = %e, size, "host buffers: no PC unordered-access buffer");
+                None
+            }
+        }
+    }
+
     /// Title memory synchronized with enhanced barriers. Creating the buffer
     /// with an initial layout keeps copies and shader accesses in the same
     /// barrier model, including when a copy destination becomes a source in
@@ -15670,7 +15718,14 @@ impl Host {
         size: u64,
         placement: Option<(&ID3D12Heap, u64)>,
     ) -> Option<ID3D12Resource> {
-        self.owned_title_buffer_as(size, placement, false)
+        self.owned_title_buffer_as(size, placement, false, false)
+    }
+
+    /// Committed GPU-owned title buffer placed in PC system memory
+    /// (`WRITE_BACK` + `L0`), falling back to card VRAM if refused.
+    pub(crate) fn owned_title_buffer_on_pc(&self, size: u64) -> Option<ID3D12Resource> {
+        self.owned_title_buffer_as(size, None, false, true)
+            .or_else(|| self.owned_title_buffer_as(size, None, false, false))
     }
 
     /// Placed GPU-owned title buffer with `D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT`.
@@ -15679,7 +15734,7 @@ impl Host {
         size: u64,
         placement: (&ID3D12Heap, u64),
     ) -> Option<ID3D12Resource> {
-        self.owned_title_buffer_as(size, Some(placement), true)
+        self.owned_title_buffer_as(size, Some(placement), true, false)
     }
 
     fn owned_title_buffer_as(
@@ -15687,6 +15742,7 @@ impl Host {
         size: u64,
         placement: Option<(&ID3D12Heap, u64)>,
         tight: bool,
+        on_pc: bool,
     ) -> Option<ID3D12Resource> {
         let device = self.device.cast::<ID3D12Device10>().ok()?;
         let mut flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
@@ -15710,10 +15766,22 @@ impl Host {
             if let Some((heap, offset)) = placement {
                 device.CreatePlacedResource2(heap, offset, &desc, D3D12_BARRIER_LAYOUT_UNDEFINED, None, None, &mut buffer)
             } else {
-                crate::made::at("card buffer", size);
-                MADE[4].fetch_add(1, Ordering::Relaxed);
-                MADE[5].fetch_add(size, Ordering::Relaxed);
-                let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+                let heap = if on_pc {
+                    crate::made::at("shared buffer", size);
+                    MADE[2].fetch_add(1, Ordering::Relaxed);
+                    MADE[3].fetch_add(size, Ordering::Relaxed);
+                    D3D12_HEAP_PROPERTIES {
+                        Type: D3D12_HEAP_TYPE_CUSTOM,
+                        CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                        MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                        ..Default::default()
+                    }
+                } else {
+                    crate::made::at("card buffer", size);
+                    MADE[4].fetch_add(1, Ordering::Relaxed);
+                    MADE[5].fetch_add(size, Ordering::Relaxed);
+                    D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }
+                };
                 device.CreateCommittedResource3(
                     &heap,
                     D3D12_HEAP_FLAG_NONE,
@@ -15726,7 +15794,7 @@ impl Host {
                 ).map(|()| {
                     if let Some(buffer) = &buffer {
                         crate::hostmem::committed(Pool::Copies, &heap, buffer);
-                        note_buffer("unordered access", buffer, size);
+                        note_buffer(if on_pc { "shared unordered access" } else { "unordered access" }, buffer, size);
                     }
                 })
             }
@@ -15734,7 +15802,7 @@ impl Host {
         match made {
             Ok(()) => buffer,
             Err(error) => {
-                tracing::warn!(%error, size, placed = placement.is_some(), "host buffers: no GPU-owned title buffer");
+                tracing::warn!(%error, size, placed = placement.is_some(), on_pc, "host buffers: no GPU-owned title buffer");
                 None
             }
         }
