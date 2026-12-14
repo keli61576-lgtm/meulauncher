@@ -59,15 +59,23 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
 /// DirectX 12 Agility SDK 1.618+ Tight Alignment feature & flag.
 const D3D12_FEATURE_D3D12_TIGHT_ALIGNMENT: D3D12_FEATURE = D3D12_FEATURE(54);
-const D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT: D3D12_RESOURCE_FLAGS = D3D12_RESOURCE_FLAGS(0x400);
+pub(crate) const D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT: D3D12_RESOURCE_FLAGS = D3D12_RESOURCE_FLAGS(0x400);
 /// Minimum placement granularity (4 KiB) for tightly-aligned buffers (16x finer than 64 KiB `STEP`).
-const TIGHT_STEP: u64 = 4 << 10;
+pub(crate) const TIGHT_STEP: u64 = 4 << 10;
 /// Cumulative bytes saved by tight buffer alignment vs 64 KiB `STEP` (since start).
 static TIGHT_SAVED_BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// Total megabytes saved by D3D12 Tight Alignment on placed buffers since startup.
 pub(crate) fn tight_saved_mb() -> u64 {
     TIGHT_SAVED_BYTES.load(Ordering::Relaxed) >> 20
+}
+
+pub(crate) fn tight_alignment_supported(device: &ID3D12Device) -> bool {
+    tight_alignment_tier(device) >= 1
+}
+
+pub(crate) fn note_tight_saved(bytes: u64) {
+    TIGHT_SAVED_BYTES.fetch_add(bytes, Ordering::Relaxed);
 }
 
 fn tight_alignment_tier(device: &ID3D12Device) -> u32 {

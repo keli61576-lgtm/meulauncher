@@ -2401,11 +2401,43 @@ impl Shadow {
             buffer
         });
         // Else placed with other copies (`crate::ownedslab`), zeroed as a
-        // committed buffer is.
+        // committed buffer is. Try 4 KiB tight alignment first when supported
+        // so small GPU-owned copies pack up to 16x denser in the 4 MiB slabs.
         let mut slab = None;
         let pooled = pooled.or_else(|| {
+            let h = host()?;
+            if crate::heaps::tight_alignment_supported(&h.device) && len <= crate::ownedslab::largest() {
+                let tight_desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: len.max(1),
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+                        | crate::heaps::D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT,
+                    ..Default::default()
+                };
+                // SAFETY: queries allocation size/alignment for a valid buffer desc.
+                let info = unsafe { h.device.GetResourceAllocationInfo(0, &[tight_desc]) };
+                if info.SizeInBytes != u64::MAX && info.SizeInBytes > 0 && info.Alignment.is_power_of_two() {
+                    let align = info.Alignment.max(crate::heaps::TIGHT_STEP);
+                    let tight_size = info.SizeInBytes.max(len.max(1)).next_multiple_of(align);
+                    if tight_size < size
+                        && let Some((heap, offset, placed)) = crate::ownedslab::place_aligned(tight_size, align)
+                        && let Some(buffer) = h
+                            .owned_title_buffer_tight(tight_size, (&heap, offset))
+                            .filter(|buffer| crate::poolheap::hold(buffer, &heap))
+                    {
+                        crate::heaps::note_tight_saved(size - tight_size);
+                        slab = Some(placed);
+                        return Some(buffer);
+                    }
+                }
+            }
             let (heap, offset, placed) = crate::ownedslab::place(size)?;
-            let buffer = host()?
+            let buffer = h
                 .owned_title_buffer(size, Some((&heap, offset)))
                 .filter(|buffer| crate::poolheap::hold(buffer, &heap))?;
             slab = Some(placed);

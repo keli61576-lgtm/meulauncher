@@ -831,6 +831,10 @@ fn twin_barrier_actions(from: u32, to: u32, flags: u32) -> (bool, Option<bool>) 
     (emit_global, copy)
 }
 
+fn should_ensure_twin(from: u32, to: u32, flags: u32) -> bool {
+    to == LAYOUT_UNORDERED_ACCESS || twin_barrier_actions(from, to, flags).1 == Some(true)
+}
+
 /// Whether an entry is one half of a split barrier (`SYNC_SPLIT` in either
 /// sync slot). Split halves must keep identical access pairs and stay
 /// paired (Microsoft's D3D12 Enhanced Barriers spec, "Split Barriers"), so
@@ -1047,8 +1051,8 @@ impl Read {
     /// says to the list and to the texture's twin.
     fn texture(&mut self, r: &TextureRecord) {
         use windows::core::Interface;
-        let resource = r.resource as crate::object::This;
-        let Some((copy, twin)) = (!resource.is_null()).then(|| crate::resource::host_side(resource)).flatten() else {
+        let resource_this = r.resource as crate::object::This;
+        let Some((copy, mut twin)) = (!resource_this.is_null()).then(|| crate::resource::host_side(resource_this)).flatten() else {
             self.refused += 1;
             return;
         };
@@ -1057,7 +1061,7 @@ impl Read {
         if copy.rest().is_some() {
             return;
         }
-        let depth_unordered = crate::resource::depth_and_unordered(resource);
+        let depth_unordered = crate::resource::depth_and_unordered(resource_this);
         let [before, after] = [0, 1].map(|i| side(r.layout[i], r.access[i], r.sync[i], depth_unordered));
         let resource = copy.texture.as_raw();
         let at = match self.copies.iter().position(|c| std::sync::Arc::ptr_eq(c, &copy)) {
@@ -1067,17 +1071,22 @@ impl Read {
                 self.copies.len() - 1
             }
         };
-        if let Some(twin) = twin {
+        if depth_unordered {
             let [from, to] = r.layout;
-            let (emit_global, copy) = twin_barrier_actions(from, to, r.flags);
-            if emit_global {
-                // The shaders' unordered access is the twin's, a texture the
-                // entry does not name: its sync and access also as a global
-                // barrier when entering, leaving, or staying in a twin layout.
-                self.take(Global { sync: r.sync, access: r.access });
+            let (emit_global, copy_dir) = twin_barrier_actions(from, to, r.flags);
+            if twin.is_none() && should_ensure_twin(from, to, r.flags) {
+                twin = crate::resource::ensure_twin(resource_this);
             }
-            if let Some(into_twin) = copy {
-                self.twins.push((into_twin, at, twin, r.sub));
+            if let Some(twin) = twin {
+                if emit_global {
+                    // The shaders' unordered access is the twin's, a texture the
+                    // entry does not name: its sync and access also as a global
+                    // barrier when entering, leaving, or staying in a twin layout.
+                    self.take(Global { sync: r.sync, access: r.access });
+                }
+                if let Some(into_twin) = copy_dir {
+                    self.twins.push((into_twin, at, twin, r.sub));
+                }
             }
         }
         self.textures.push(Texture {
@@ -2470,5 +2479,18 @@ mod copy_source_layout_tests {
         assert_eq!(d.sync, [SYNC_COMPUTE_SHADING, SYNC_COPY]);
         assert_eq!(d.access, [ACCESS_SHADER_RESOURCE, ACCESS_COPY_DEST]);
         assert_eq!(d.layout, [27, LAYOUT_COPY_DEST]);
+    }
+
+    #[test]
+    fn lazy_depth_twin_only_allocates_on_uav_transition() {
+        assert!(!should_ensure_twin(LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_SHADER_RESOURCE, 0));
+        assert!(!should_ensure_twin(LAYOUT_SHADER_RESOURCE, LAYOUT_DEPTH_STENCIL_WRITE, 0));
+        assert!(!should_ensure_twin(LAYOUT_COMMON, LAYOUT_DEPTH_STENCIL_WRITE, 0));
+        assert!(!should_ensure_twin(LAYOUT_UNORDERED_ACCESS, LAYOUT_DEPTH_STENCIL_WRITE, 0));
+
+        assert!(should_ensure_twin(LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_UNORDERED_ACCESS, 0));
+        assert!(should_ensure_twin(LAYOUT_COMMON, LAYOUT_UNORDERED_ACCESS, 0));
+        assert!(should_ensure_twin(LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS, BARRIER_FLAG_DISCARD));
+        assert!(should_ensure_twin(LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS, 0));
     }
 }

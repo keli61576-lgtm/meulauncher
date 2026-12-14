@@ -2033,12 +2033,9 @@ pub(crate) struct HostList {
     pipelines: Mutex<Vec<std::sync::Arc<str>>>,
     /// The work its indirect executions may still do (`indirect`): a
     /// shader-writable word, zeroed when the list is submitted, and after
-    /// it what the clamp notes about mesh records. In memory the CPU maps.
-    budget: OnceLock<Option<(ID3D12Resource, usize)>>,
-    /// The same words in the card's own memory ([`card_budget`]), which the
-    /// clamp uses instead when there is one: zeroed in the list before its
-    /// first clamp, its notes copied to `budget` when the list closes.
-    card_budget: OnceLock<Option<ID3D12Resource>>,
+    /// it what the clamp notes about mesh records. Sub-allocated from shared
+    /// 64 KiB PC slabs so hundreds of lists share a few buffers.
+    budget: OnceLock<Option<BudgetSlot>>,
     /// Device-local scratch buffer for clamped indirect arguments (`indirect`),
     /// grown to the largest indirect execution recorded on the list.
     indirect_args: Mutex<Option<(ID3D12Resource, u64)>>,
@@ -3762,6 +3759,9 @@ struct Deferred {
     /// Whether the indirect-work budget is zeroed for this recording (a
     /// step on the CPU, or in the list for the card's copy).
     budget_zeroed: bool,
+    /// Per-recording leased card-memory indirect budget buffer, returned to
+    /// [`CARD_BUDGET_POOL`] when the recording clears after close/submission.
+    card_budget: Option<ID3D12Resource>,
     /// The bytes of the indirect scratch buffer the clamps of this
     /// recording wrote, from its start ([`HostList::indirect_slot`]).
     indirect_used: u64,
@@ -3863,6 +3863,7 @@ impl Deferred {
             readbacks,
             readback_backs,
             budget_zeroed,
+            card_budget,
             indirect_used,
             open_uses,
             at_close,
@@ -3890,6 +3891,9 @@ impl Deferred {
         readbacks.reuse();
         readback_backs.reuse();
         *budget_zeroed = false;
+        if let Some(card) = card_budget.take() {
+            return_card_budget(card);
+        }
         *indirect_used = 0;
         open_uses.reuse();
         at_close.reuse();
@@ -6973,7 +6977,6 @@ impl Host {
                 leases: Mutex::new([lease, None]),
                 pipelines: Mutex::default(),
                 budget: OnceLock::new(),
-                card_budget: OnceLock::new(),
                 indirect_args: Mutex::default(),
                 card_constants: Mutex::default(),
                 card_reads: Mutex::default(),
@@ -12580,21 +12583,160 @@ impl HostList {
         scratch.chunks.iter().map(|c| c.1).sum()
     }
 
+const BUDGET_SLOT: u64 = 256;
+const BUDGET_SLAB_BYTES: u64 = 64 << 10;
+const CARD_BUDGET_POOL_CAP: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SlotAlloc {
+    Reuse(usize, u64),
+    Bump(usize, u64),
+    NeedSlab,
+}
+
+struct SlotAllocator {
+    slab_bytes: u64,
+    slot_bytes: u64,
+    slabs: Vec<u64>,
+    free: Vec<(usize, u64)>,
+}
+
+impl SlotAllocator {
+    const fn new(slab_bytes: u64, slot_bytes: u64) -> Self {
+        Self { slab_bytes, slot_bytes, slabs: Vec::new(), free: Vec::new() }
+    }
+
+    fn alloc_existing(&mut self) -> SlotAlloc {
+        if let Some((slab, offset)) = self.free.pop() {
+            return SlotAlloc::Reuse(slab, offset);
+        }
+        if let Some((idx, next)) = self.slabs.iter_mut().enumerate().last()
+            && *next + self.slot_bytes <= self.slab_bytes
+        {
+            let offset = *next;
+            *next += self.slot_bytes;
+            return SlotAlloc::Bump(idx, offset);
+        }
+        SlotAlloc::NeedSlab
+    }
+
+    fn push_slab(&mut self) -> (usize, u64) {
+        let idx = self.slabs.len();
+        self.slabs.push(self.slot_bytes);
+        (idx, 0)
+    }
+
+    fn free_slot(&mut self, slab: usize, offset: u64) {
+        self.free.push((slab, offset));
+    }
+}
+
+struct BudgetSlabPool {
+    alloc: SlotAllocator,
+    slabs: Vec<(ID3D12Resource, usize)>,
+}
+
+static BUDGET_SLABS: Mutex<BudgetSlabPool> = Mutex::new(BudgetSlabPool {
+    alloc: SlotAllocator::new(BUDGET_SLAB_BYTES, BUDGET_SLOT),
+    slabs: Vec::new(),
+});
+
+static CARD_BUDGET_POOL: Mutex<Vec<ID3D12Resource>> = Mutex::new(Vec::new());
+
+struct BudgetSlot {
+    slab_idx: usize,
+    offset: u64,
+    buffer: ID3D12Resource,
+    data: usize,
+}
+
+impl Drop for BudgetSlot {
+    fn drop(&mut self) {
+        let mut pool = BUDGET_SLABS.lock().unwrap_or_else(|e| e.into_inner());
+        pool.alloc.free_slot(self.slab_idx, self.offset);
+    }
+}
+
+impl BudgetSlot {
+    fn alloc() -> Option<Self> {
+        {
+            let mut pool = BUDGET_SLABS.lock().unwrap_or_else(|e| e.into_inner());
+            match pool.alloc.alloc_existing() {
+                SlotAlloc::Reuse(slab_idx, offset) => {
+                    let (buffer, base) = pool.slabs[slab_idx].clone();
+                    let data = base + offset as usize;
+                    drop(pool);
+                    // SAFETY: this 256-byte slot belongs exclusively to this `BudgetSlot`
+                    // and lies inside a mapped 64 KiB write-back buffer.
+                    unsafe { std::ptr::write_bytes(data as *mut u8, 0, 40) };
+                    return Some(Self { slab_idx, offset, buffer, data });
+                }
+                SlotAlloc::Bump(slab_idx, offset) => {
+                    let (buffer, base) = pool.slabs[slab_idx].clone();
+                    let data = base + offset as usize;
+                    return Some(Self { slab_idx, offset, buffer, data });
+                }
+                SlotAlloc::NeedSlab => {}
+            }
+        }
+        let (buffer, ptr) = host()?.shared_buffer(Pool::Bind, BUDGET_SLAB_BYTES)?;
+        name(&buffer, || "indirect budgets slab".into());
+        let mut pool = BUDGET_SLABS.lock().unwrap_or_else(|e| e.into_inner());
+        let (slab_idx, offset) = pool.alloc.push_slab();
+        let base = ptr as usize;
+        pool.slabs.push((buffer.clone(), base));
+        Some(Self { slab_idx, offset, buffer, data: base })
+    }
+}
+
+fn take_card_budget(list: &ID3D12GraphicsCommandList) -> Option<ID3D12Resource> {
+    list.cast::<ID3D12GraphicsCommandList2>().ok()?;
+    if let Some(buf) = CARD_BUDGET_POOL.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+        return Some(buf);
+    }
+    let h = host()?;
+    let buffer = crate::heaps::buffer(
+        &h.device,
+        crate::heaps::Kind::Card,
+        Pool::Bind,
+        256,
+        D3D12_RESOURCE_STATE_COMMON,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    )
+    .or_else(|| h.uav_buffer(Pool::Bind, 256))?;
+    name(&buffer, || "indirect budget".to_owned());
+    Some(buffer)
+}
+
+fn return_card_budget(buf: ID3D12Resource) {
+    let mut pool = CARD_BUDGET_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    if pool.len() < CARD_BUDGET_POOL_CAP {
+        pool.push(buf);
+    }
+}
+
     /// The host address of the list's indirect-work budget, zeroed at each
     /// submission of the list from the first use after a reset on.
     pub(crate) fn budget(&self) -> Option<u64> {
-        let (buffer, data) = self
-            .budget
-            .get_or_init(|| {
-                let (b, d) = host()?.shared_buffer(Pool::Bind, 256)?;
-                Some((b, d as usize))
-            })
-            .as_ref()?;
-        let card = self.card_budget.get_or_init(|| self.make_card_budget()).as_ref();
+        let slot = self.budget.get_or_init(BudgetSlot::alloc).as_ref()?;
+        {
+            let deferred = self.deferred();
+            if deferred.budget_zeroed {
+                // SAFETY: live buffers kept by `self.budget` / `deferred.card_budget`.
+                return Some(unsafe {
+                    match &deferred.card_budget {
+                        Some(card) => card.GetGPUVirtualAddress(),
+                        None => slot.buffer.GetGPUVirtualAddress() + slot.offset,
+                    }
+                });
+            }
+        }
+        let card = take_card_budget(&self.list);
         let mut deferred = self.deferred();
-        if !deferred.budget_zeroed {
+        let zero_now = if !deferred.budget_zeroed {
             deferred.budget_zeroed = true;
-            let at = *data;
+            deferred.card_budget = card;
+            let at = slot.data;
             // SAFETY: the list's own mapped words, written before it runs.
             // The words after the budget hold what the clamp noted about the
             // list's last run (mesh dispatches: the largest group count
@@ -12628,24 +12770,26 @@ impl HostList {
                     words.add(k).write_volatile(0);
                 }
             })));
-            drop(deferred);
-            if let Some(card) = card {
-                self.zero_card_budget(card);
+            true
+        } else {
+            if let Some(extra) = card {
+                return_card_budget(extra);
             }
+            false
+        };
+        // SAFETY: live buffers kept by `self.budget` / `deferred.card_budget`.
+        let gpu = unsafe {
+            match &deferred.card_budget {
+                Some(card) => card.GetGPUVirtualAddress(),
+                None => slot.buffer.GetGPUVirtualAddress() + slot.offset,
+            }
+        };
+        let zero_card = zero_now.then(|| deferred.card_budget.clone()).flatten();
+        drop(deferred);
+        if let Some(card) = zero_card {
+            self.zero_card_budget(&card);
         }
-        // SAFETY: a live buffer.
-        Some(unsafe { card.unwrap_or(buffer).GetGPUVirtualAddress() })
-    }
-
-    /// The budget's words in the card's own memory, if the list can zero
-    /// them itself (`WriteBufferImmediate`). The clamp charges them with
-    /// atomics, at least two in a row for every clamp; in mapped memory on
-    /// a card of its own each of them crosses the bus.
-    fn make_card_budget(&self) -> Option<ID3D12Resource> {
-        self.list.cast::<ID3D12GraphicsCommandList2>().ok()?;
-        let buffer = host()?.uav_buffer(Pool::Bind, 256)?;
-        name(&buffer, || "indirect budget".to_owned());
-        Some(buffer)
+        Some(gpu)
     }
 
     /// Records, before the list's first clamp, the zeroing of the card's
@@ -12682,12 +12826,14 @@ impl HostList {
     /// of the budget: its notes on mesh records go to the mapped words
     /// (read at the next submission), and it goes back to common.
     fn card_budget_out(&self) {
-        if !self.deferred().budget_zeroed {
+        let (zeroed, card) = {
+            let deferred = self.deferred();
+            (deferred.budget_zeroed, deferred.card_budget.clone())
+        };
+        if !zeroed {
             return;
         }
-        let (Some(Some(card)), Some(Some((mapped, _)))) =
-            (self.card_budget.get(), self.budget.get())
-        else {
+        let (Some(card), Some(Some(slot))) = (card, self.budget.get()) else {
             return;
         };
         self.note_gpu_work();
@@ -12695,14 +12841,14 @@ impl HostList {
         // mapped one is promoted from common to the copy destination.
         unsafe {
             self.list.ResourceBarrier(&[transition(
-                card,
+                &card,
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
             // The budget spent too, for the frame line (`BUDGET_SPENT`).
-            self.list.CopyBufferRegion(mapped, 0, card, 0, 40);
+            self.list.CopyBufferRegion(&slot.buffer, slot.offset, &card, 0, 40);
             self.list.ResourceBarrier(&[transition(
-                card,
+                &card,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
                 D3D12_RESOURCE_STATE_COMMON,
             )]);
@@ -15524,7 +15670,29 @@ impl Host {
         size: u64,
         placement: Option<(&ID3D12Heap, u64)>,
     ) -> Option<ID3D12Resource> {
+        self.owned_title_buffer_as(size, placement, false)
+    }
+
+    /// Placed GPU-owned title buffer with `D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT`.
+    pub(crate) fn owned_title_buffer_tight(
+        &self,
+        size: u64,
+        placement: (&ID3D12Heap, u64),
+    ) -> Option<ID3D12Resource> {
+        self.owned_title_buffer_as(size, Some(placement), true)
+    }
+
+    fn owned_title_buffer_as(
+        &self,
+        size: u64,
+        placement: Option<(&ID3D12Heap, u64)>,
+        tight: bool,
+    ) -> Option<ID3D12Resource> {
         let device = self.device.cast::<ID3D12Device10>().ok()?;
+        let mut flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        if tight && placement.is_some() {
+            flags |= crate::heaps::D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT;
+        }
         let desc = D3D12_RESOURCE_DESC1 {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
             Width: size.max(1),
@@ -15533,7 +15701,7 @@ impl Host {
             MipLevels: 1,
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            Flags: flags,
             ..Default::default()
         };
         let mut buffer: Option<ID3D12Resource> = None;
@@ -17270,5 +17438,26 @@ mod mips_retire_batch_tests {
         let (empty, empty_bytes) = dedup_buffers_by_key(Vec::<Buf>::new(), |b| b.ptr, |b| b.bytes);
         assert!(empty.is_empty());
         assert_eq!(empty_bytes, 0);
+    }
+
+    #[test]
+    fn indirect_budget_slot_allocator_packs_256_per_slab_and_reuses() {
+        let mut alloc = super::SlotAllocator::new(super::BUDGET_SLAB_BYTES, super::BUDGET_SLOT);
+        let mut got = Vec::new();
+        for i in 0..257 {
+            let (slab, offset) = match alloc.alloc_existing() {
+                super::SlotAlloc::Bump(s, o) | super::SlotAlloc::Reuse(s, o) => (s, o),
+                super::SlotAlloc::NeedSlab => alloc.push_slab(),
+            };
+            got.push((slab, offset));
+            if i < 256 {
+                assert_eq!(slab, 0);
+                assert_eq!(offset, i * 256);
+            } else {
+                assert_eq!((slab, offset), (1, 0));
+            }
+        }
+        alloc.free_slot(0, 512);
+        assert_eq!(alloc.alloc_existing(), super::SlotAlloc::Reuse(0, 512));
     }
 }
