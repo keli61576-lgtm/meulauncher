@@ -28,7 +28,7 @@ struct Shard {
 }
 
 impl Shard {
-    const fn new() -> Self {
+    fn new() -> Self {
         Self {
             map: HashMap::new(),
             order: VecDeque::new(),
@@ -55,7 +55,7 @@ fn budget_bytes() -> usize {
 fn cache() -> &'static Cache {
     CACHE.get_or_init(|| Cache {
         budget_bytes: budget_bytes(),
-        shards: [const { Mutex::new(Shard::new()) }; SHARDS],
+        shards: std::array::from_fn(|_| Mutex::new(Shard::new())),
     })
 }
 
@@ -111,7 +111,7 @@ mod tests {
     fn test_cache(budget_bytes: usize) -> Cache {
         Cache {
             budget_bytes,
-            shards: [const { Mutex::new(Shard::new()) }; SHARDS],
+            shards: std::array::from_fn(|_| Mutex::new(Shard::new())),
         }
     }
 
@@ -119,7 +119,7 @@ mod tests {
     fn inflate_cache_evicts_oldest_under_budget_and_skips_oversized() {
         let c = test_cache(16 * 1024); // 1 KiB per shard
         let mut keys = Vec::new();
-        for i in 0..64u64 {
+        for i in 0..512u64 {
             let k = Key {
                 file_gen: 1,
                 offset: i * 4096,
