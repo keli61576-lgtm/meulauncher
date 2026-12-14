@@ -57,11 +57,14 @@ const LIKE_DRAWS: f64 = 0.20;
 const FEW_DRAWS: f64 = 500.0;
 /// The share by which deferring must score better in a pair to count as a
 /// win.
-const MARGIN: f64 = 0.03;
+const MARGIN: f64 = 0.02;
 /// The weight of the frame-to-frame change in a window's score.
 const UNEVEN: f64 = 0.5;
 /// The weight of the longest frame's distance above the mean.
 const TAIL: f64 = 0.25;
+/// Discard windows poisoned by multi-second world-loading / asset-stream freezes.
+const OUTLIER_HITCH_MS: f64 = 500.0;
+const OUTLIER_RATIO: f64 = 5.0;
 
 /// A window's frames.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -101,6 +104,9 @@ impl Window {
             return None;
         }
         let mean = self.ms / f64::from(self.frames);
+        if self.worst >= OUTLIER_HITCH_MS && self.worst > OUTLIER_RATIO * mean {
+            return None;
+        }
         let uneven = if self.steps_n > 0 { self.steps / f64::from(self.steps_n) } else { 0.0 };
         Some(mean + UNEVEN * uneven + TAIL * (self.worst - mean).max(0.0))
     }
@@ -132,9 +138,9 @@ pub(super) fn verdict(pairs: &[(Window, Window)]) -> Verdict {
     ratios.sort_by(f64::total_cmp);
     let n = ratios.len();
     let ratio = if n == 0 { 1.0 } else if n % 2 == 1 { ratios[n / 2] } else { (ratios[n / 2 - 1] + ratios[n / 2]) / 2.0 };
-    // Most pairs, and at least half the trial's (a trial of few usable
-    // pairs keeps the title's threads).
-    let defer = n * 2 >= PAIRS && wins * 2 > n && ratio < 1.0 - MARGIN;
+    // At least half the pairs and median strictly better than `1 - MARGIN`
+    // (a clear tie keeps the title's threads).
+    let defer = n * 2 >= PAIRS && wins * 2 >= n && ratio < 1.0 - MARGIN;
     Verdict { defer, pairs: n, wins, ratio }
 }
 
@@ -239,7 +245,8 @@ impl Adapt {
                 let next = if v.pairs * 2 < PAIRS {
                     RETRY
                 } else {
-                    if self.last_winner == Some(v.defer) {
+                    let clear_win = v.defer || v.ratio >= 1.0;
+                    if clear_win && self.last_winner == Some(v.defer) {
                         self.streak = self.streak.saturating_add(1);
                     } else {
                         self.last_winner = Some(v.defer);
@@ -415,5 +422,53 @@ mod tests {
         assert_eq!(v.len(), 1);
         assert!(v[0].defer);
         assert_eq!(a.hold(), HOLD);
+    }
+
+    #[test]
+    fn outlier_hitch_discarded_half_wins_with_margin_accepted_and_borderline_does_not_backoff() {
+        let stall = Window {
+            frames: 20,
+            ms: 20.0 * 150.0,
+            steps: 0.0,
+            steps_n: 19,
+            draws: 20.0 * 6000.0,
+            worst: 2500.0,
+        };
+        assert!(stall.score().is_none(), "loading stall outlier must be discarded");
+
+        let mk = |ms: f64| Window {
+            frames: 40,
+            ms: 40.0 * ms,
+            steps: 0.0,
+            steps_n: 39,
+            draws: 40.0 * 6000.0,
+            worst: ms,
+        };
+        let half_wins = [
+            (mk(95.0), mk(100.0)),
+            (mk(95.0), mk(100.0)),
+            (mk(95.0), mk(100.0)),
+            (mk(99.0), mk(100.0)),
+            (mk(99.0), mk(100.0)),
+            (mk(99.0), mk(100.0)),
+        ];
+        let v = verdict(&half_wins);
+        assert!(v.defer, "3/6 wins with 0.97 median ratio (< 0.98) must prefer ours=true: {v:?}");
+        assert_eq!(v.wins, 3);
+        assert_eq!(v.pairs, 6);
+
+        let (mut at, mut drawn) = (Instant::now(), 0);
+        let mut a = Adapt::new(at);
+        let borderline = |defer, _| (if defer { 39.6 } else { 40.0 }, 6000);
+        for trial in 0..2 {
+            let v = run(&mut a, &mut at, &mut drawn, 14.0, borderline);
+            assert_eq!(v.len(), 1, "trial {trial}: {v:?}");
+            assert!(!v[0].defer);
+            assert!(v[0].ratio < 1.0);
+            assert_eq!(a.hold(), HOLD, "borderline ours=false with ratio < 1.0 must not backoff");
+            at += a.hold() + Duration::from_secs(1);
+            drawn += 6000;
+            assert!(a.frame(at, drawn).is_none());
+        }
     }
 }
