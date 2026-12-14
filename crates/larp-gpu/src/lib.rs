@@ -32,6 +32,7 @@ mod made;
 mod heaps;
 mod sparse;
 pub mod cardmem;
+mod engine_xray;
 mod hostmem;
 mod poolheap;
 mod ownedslab;

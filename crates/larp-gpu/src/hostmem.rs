@@ -191,7 +191,9 @@ pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3
         // SAFETY: a plain query on a live device.
         unsafe { host.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes }
     };
-    tag(resource, pool, place_of(heap), bytes);
+    let place = place_of(heap);
+    let xray_id = crate::engine_xray::record_resource(pool.name(), place == Place::Card, bytes, &desc);
+    tag(resource, pool, place, bytes, xray_id);
 }
 
 /// `heap`, made for `pool` and used whole by it, is counted into it until
@@ -199,7 +201,9 @@ pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3
 pub(crate) fn heap(pool: Pool, heap: &ID3D12Heap) {
     // SAFETY: a plain query of a live heap.
     let desc = unsafe { heap.GetDesc() };
-    tag(heap, pool, place_of(&desc.Properties), desc.SizeInBytes);
+    let place = place_of(&desc.Properties);
+    let xray_id = crate::engine_xray::record_heap(pool.name(), place == Place::Card, desc.SizeInBytes);
+    tag(heap, pool, place, desc.SizeInBytes, xray_id);
 }
 
 /// A heap of `crate::heaps`' of `bytes` was made at `place`;
@@ -227,8 +231,8 @@ pub(crate) fn piece_back(pool: Pool, place: Place, bytes: u64) {
 }
 
 /// Counts `bytes` at `place` into `pool` until the host destroys `object`.
-fn tag(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64) {
-    let tag = Box::into_raw(Box::new(Tag { methods: &METHODS, refs: AtomicU32::new(1), pool, place, bytes }));
+fn tag(object: &ID3D12Object, pool: Pool, place: Place, bytes: u64, xray_id: u64) {
+    let tag = Box::into_raw(Box::new(Tag { methods: &METHODS, refs: AtomicU32::new(1), pool, place, bytes, xray_id }));
     // SAFETY: a COM object of ours, its first field its method table; the
     // `IUnknown` made here owns the reference it was made with.
     let unknown = unsafe { IUnknown::from_raw(tag.cast()) };
@@ -254,6 +258,7 @@ struct Tag {
     pool: Pool,
     place: Place,
     bytes: u64,
+    xray_id: u64,
 }
 
 #[repr(C)]
@@ -297,6 +302,9 @@ impl Tag {
             // SAFETY: the last reference: made by `Box::into_raw` in `tag`.
             let tag = unsafe { Box::from_raw(this.cast::<Tag>()) };
             sub(tag.pool as usize, tag.place as usize, tag.bytes);
+            if tag.xray_id != 0 {
+                crate::engine_xray::remove_alloc(tag.xray_id);
+            }
         }
         left
     }
@@ -482,6 +490,7 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool, as_info: bool) {
         crate::cardmem::line(&a, kept)
     );
     if as_info {
+        crate::engine_xray::append_mem_summary(&msg);
         tracing::info!("{msg}");
     } else {
         tracing::debug!("{msg}");
