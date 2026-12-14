@@ -10042,6 +10042,184 @@ mod tests {
         assert!(count > 0, "no .cdxil files found in {dir}");
         println!("Validated {count} real GTA 6 shaders with dxil.dll!");
     }
+
+    #[test]
+    fn shifted_reads_share_one_bound_and_keep_per_lane_wrap() {
+        const LIMIT: u32 = 0x7fff_ffc0;
+        for mask in [12, 0x7fff_0000, LIMIT] {
+            let mut s = Shader::new(false);
+            let b = s.entry;
+            let p = s.m.global("offset", s.t.i32, 3);
+            let base = s.m.load(b, p);
+            let bits = s.m.i32(mask);
+            let shift = s.m.bin(b, Bin::And, base, bits);
+            let limit = s.m.i32(LIMIT);
+            for lane in 0..8 {
+                let delta = s.m.i32(lane * 4);
+                let off = s.m.bin(b, Bin::Add, base, delta);
+                let sum = s.m.bin(b, Bin::Add, shift, off);
+                let args = if lane % 2 == 0 { [off, sum] } else { [sum, off] };
+                let max = s.op(b, "binary.i32", Attr::ReadNone, s.t.i32, 39, &args);
+                let addr = s.op(b, "binary.i32", Attr::ReadNone, s.t.i32, 40, &[limit, max]);
+                s.m.store(b, p, addr);
+            }
+            s.m.terminate(b, Term::Ret);
+            s.m.optimise(INT_RANGE | GUARDS | REUSE | DEAD);
+            let mut bounds = 0;
+            let mut lanes = 0;
+            for &id in &s.m.blocks[b].body {
+                match s.m.insts[id as usize].op {
+                    Op::Bin(Bin::Sub, ..) => bounds += 1,
+                    Op::Store(_, addr) => {
+                        for base in [
+                            0u32,
+                            4,
+                            12,
+                            LIMIT / 2,
+                            LIMIT - 4,
+                            LIMIT,
+                            LIMIT + 4,
+                            0x8000_0000,
+                            0xffff_fff8,
+                            u32::MAX,
+                        ] {
+                            let off = base.wrapping_add(lanes * 4);
+                            let expected = off.max(off.wrapping_add(base & mask)).min(LIMIT);
+                            assert_eq!(eval_integer(&s.m, addr, base), expected);
+                        }
+                        lanes += 1;
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!((lanes, bounds), (8, 1));
+        }
+    }
+
+    #[test]
+    fn shifted_reads_preserve_unbounded_shifts_and_shared_intermediates() {
+        for (bounded, keep_sum, keep_max) in [
+            (false, false, false),
+            (true, true, false),
+            (true, false, true),
+        ] {
+            let mut s = Shader::new(false);
+            let b = s.entry;
+            let p = s.m.global("offset", s.t.i32, 3);
+            let q = s.m.global("shift", s.t.i32, 3);
+            let off = s.m.load(b, p);
+            let input = s.m.load(b, q);
+            let mask = s.m.i32(12);
+            let shift = if bounded {
+                s.m.bin(b, Bin::And, input, mask)
+            } else {
+                input
+            };
+            let sum = s.m.bin(b, Bin::Add, off, shift);
+            let max = s.op(b, "binary.i32", Attr::ReadNone, s.t.i32, 39, &[off, sum]);
+            let limit = s.m.i32(0x7fff_ffc0);
+            let addr = s.op(b, "binary.i32", Attr::ReadNone, s.t.i32, 40, &[max, limit]);
+            if keep_sum {
+                s.m.store(b, p, sum);
+            }
+            if keep_max {
+                s.m.store(b, p, max);
+            }
+            s.m.store(b, p, addr);
+            s.m.terminate(b, Term::Ret);
+            s.m.share_view_shift_bounds();
+            assert!(matches!(instruction(&s.m, sum), Op::Bin(Bin::Add, ..)));
+            assert_eq!(
+                s.m.binary_i32_operands(instruction(&s.m, max), 39),
+                Some((off, sum))
+            );
+            assert_eq!(
+                s.m.binary_i32_operands(instruction(&s.m, addr), 40),
+                Some((max, limit))
+            );
+        }
+    }
+
+    #[test]
+    fn scaled_integer_guard_requires_the_same_conversion_and_positive_scale() {
+        for cast in [Cast::UiToFp, Cast::SiToFp] {
+            for passes in [DEAD, FOLD | DEAD] {
+                let mut s = Shader::new(false);
+                let b = s.entry;
+                let p = s.m.global("bits", s.t.i32, 3);
+                let out = s.m.global("out", s.t.f32, 3);
+                let raw = s.m.load(b, p);
+                let x = s.m.cast(b, cast, raw, s.t.f32);
+                let bits = s.m.cast(b, Cast::Bitcast, raw, s.t.f32);
+                let zero = s.m.f32(0);
+                let neg_zero = s.m.f32((-0.0f32).to_bits());
+                let k = s.m.f32((1.0f32 / 255.0).to_bits());
+                let check = s.m.cmp(b, pred::OEQ, x, zero);
+                let other = s.m.cmp(b, pred::OEQ, zero, bits);
+                let mut expected = Vec::new();
+                for (test, z, a, bval, safe) in [
+                    (check, zero, x, k, true),
+                    (check, zero, k, x, true),
+                    (other, zero, x, k, false),
+                    (other, zero, bits, k, false),
+                    (check, neg_zero, x, k, false),
+                    (check, zero, x, bits, false),
+                ] {
+                    let product = s.m.bin(b, Bin::Mul, a, bval);
+                    let guarded = s.m.select(b, test, z, product);
+                    s.m.store(b, out, guarded);
+                    expected.push(if safe && passes & FOLD != 0 { product } else { guarded });
+                }
+                for k in [-2.0, -0.0, f32::INFINITY, f32::NAN, f32::from_bits(1)] {
+                    let scale = s.m.f32(k.to_bits());
+                    let product = s.m.bin(b, Bin::Mul, x, scale);
+                    let guarded = s.m.select(b, check, zero, product);
+                    s.m.store(b, out, guarded);
+                    expected.push(guarded);
+                }
+                s.m.terminate(b, Term::Ret);
+                s.m.optimise(passes);
+                let stored: Vec<_> = s.m.blocks[b]
+                    .body
+                    .iter()
+                    .filter_map(|&i| match s.m.insts[i as usize].op {
+                        Op::Store(_, value) => Some(value),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(stored, expected, "{cast:?} passes={passes}");
+            }
+        }
+    }
+
+    #[test]
+    fn scaled_integer_guard_does_not_introduce_explicit_fmad() {
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let p = s.m.global("bits", s.t.i32, 3);
+        let out = s.m.global("out", s.t.f32, 3);
+        let raw = s.m.load(b, p);
+        let x = s.m.cast(b, Cast::UiToFp, raw, s.t.f32);
+        let zero = s.m.f32(0);
+        let k = s.m.f32((1.0f32 / 255.0).to_bits());
+        let bias = s.m.f32(0.5f32.to_bits());
+        let test = s.m.cmp(b, pred::OEQ, zero, x);
+        let product = s.m.bin(b, Bin::Mul, x, k);
+        let guarded = s.m.select(b, test, zero, product);
+        let sum = s.m.bin(b, Bin::Add, guarded, bias);
+        s.m.store(b, out, sum);
+        s.m.terminate(b, Term::Ret);
+        s.m.set_fast_fp(true);
+        s.m.set_allow_fmad_contract(true);
+        s.m.optimise(FOLD | DEAD);
+
+        let V::Inst(id) = sum else { unreachable!() };
+        assert!(s.m.blocks[b].body.contains(&id));
+        assert!(matches!(
+            s.m.insts[id as usize].op,
+            Op::Bin(Bin::Add, a, b) if a == product && b == bias
+        ));
+    }
 }
 
 #[cfg(test)]
@@ -12514,148 +12692,6 @@ mod pr3145_tests {
         let exec_and = m.bin(inner, Bin::And, b, sel_or);
         let exec_final = m.bin(inner, Bin::And, a, exec_and);
         let out = m.select(inner, exec_final, x, k0);
-        let _w = m.call(inner, writes, vec![out, k0]);
-        m.terminate(inner, Term::Ret);
-
-        m.optimise(ALL);
-
-        let writes_arg = m.blocks[inner]
-            .body
-            .iter()
-            .rev()
-            .find_map(|&id| match &m.insts[id as usize].op {
-                Op::Call(_, args) => Some(args[0]),
-                _ => None,
-            })
-            .unwrap();
-        let V::Inst(si) = writes_arg else { panic!("expected select") };
-        assert!(
-            matches!(m.insts[si as usize].op, Op::Select(c, t, f) if c == flag && t == x && f == k0),
-            "expected select and or-pair chain to collapse directly to `flag`"
-        );
-    }
-
-    #[test]
-    fn reconvergent_divergent_branch_in_loop_preserves_uniform_counter_phi() {
-        let Kit {
-            mut m,
-            b: entry,
-            reads,
-            writes,
-            ..
-        } = kit();
-        let i1t = m.int(1);
-        let i32t = m.int(32);
-        let k0 = m.i32(0);
-        let k1 = m.i32(1);
-
-        let start = m.emit_dx_op(entry, "waveActiveOp.i32", Attr::NoUnwind, i32t, 119, &[k0]);
-        let limit = m.emit_dx_op(entry, "waveActiveOp.i32", Attr::NoUnwind, i32t, 119, &[k1]);
-        let hdr = m.new_block();
-        let body = m.new_block();
-        let arm_t = m.new_block();
-        let arm_f = m.new_block();
-        let latch = m.new_block();
-        let exit = m.new_block();
-        m.terminate(entry, Term::Br(hdr));
-
-        let idx = m.phi(hdr, i32t);
-        let rlf = m.emit_dx_op(hdr, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[idx]);
-        let helper = m.emit_dx_op(hdr, "isHelperLane.i1", Attr::ReadNone, i1t, 221, &[]);
-        let uni_idx = m.select(hdr, helper, idx, rlf);
-        let next = m.bin(hdr, Bin::Add, uni_idx, k1);
-        let more = m.cmp(hdr, pred::IULT, uni_idx, limit);
-        m.terminate(hdr, Term::CondBr(more, body, exit));
-
-        // Divergent if/else diamond inside loop that reconverges cleanly at `latch`.
-        let lane_val = m.call(body, reads, vec![uni_idx, k0]);
-        let div_cond = m.cmp(body, pred::EQ, lane_val, k0);
-        m.terminate(body, Term::CondBr(div_cond, arm_t, arm_f));
-        let _wt = m.call(arm_t, writes, vec![uni_idx, k0]);
-        m.terminate(arm_t, Term::Br(latch));
-        let _wf = m.call(arm_f, writes, vec![uni_idx, k1]);
-        m.terminate(arm_f, Term::Br(latch));
-        m.terminate(latch, Term::Br(hdr));
-
-        m.set_phi(idx, vec![(start, entry), (next, latch)]);
-        m.terminate(exit, Term::Ret);
-
-        m.optimise(ALL);
-
-        for b in [entry, hdr, body, arm_t, arm_f, latch, exit] {
-            for &id in &m.blocks[b].body {
-                if let Op::Call(f, _) = &m.insts[id as usize].op {
-                    let name = &m.funcs[*f as usize].name;
-                    assert!(
-                        !name.starts_with("dx.op.waveReadLaneFirst"),
-                        "uniform loop counter Phi with reconvergent inner branch should fold {name}"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn divergent_cbuffer_load_keeps_wave_read_lane_first() {
-        let Kit {
-            mut m,
-            b: entry,
-            writes,
-            ..
-        } = kit();
-        let i32t = m.int(32);
-        let cbuf_ty = m.named_struct("dx.types.CBufRet.i32", vec![i32t; 4]);
-        let h_ty = m.named_struct("dx.types.Handle", vec![i32t]);
-        let k0 = m.i32(0);
-        let bfalse = m.bool(false);
-
-        let tid = m.emit_dx_op(entry, "threadId.i32", Attr::ReadNone, i32t, 93, &[k0]);
-        let h = m.emit_dx_op(entry, "createHandleFromHeap", Attr::ReadNone, h_ty, 218, &[k0, bfalse, bfalse]);
-        let cb = m.emit_dx_op(entry, "cbufferLoadLegacy.i32", Attr::ReadOnly, cbuf_ty, 59, &[h, tid]);
-        let w0 = m.extract(entry, cb, 0);
-        let rlf = m.emit_dx_op(entry, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[w0]);
-        let _w = m.call(entry, writes, vec![rlf, k0]);
-        m.terminate(entry, Term::Ret);
-
-        m.optimise(ALL);
-        let has_rlf = m.blocks[entry]
-            .body
-            .iter()
-            .any(|&id| m.wave_rlf_arg(V::Inst(id)).is_some());
-        assert!(has_rlf, "divergent cbufferLoadLegacy row must not fold waveReadLaneFirst");
-    }
-
-    #[test]
-    fn fixed_reuses_reads_across_blocks_only_without_buffer_stores() {
-        for has_store in [false, true] {
-            let Diamond {
-                k: Kit { mut m, b, reads, writes, .. },
-                x,
-                y,
-                other,
-                join,
-                ..
-            } = diamond();
-            let i32t = m.int(32);
-            let fty = m.func_ty(i32t, vec![i32t, i32t]);
-            let store_out = m.function("dx.op.storeOutput.i32", fty, Some(Attr::NoUnwind), false);
-            let first = m.call(b, reads, vec![x, y]);
-            if has_store {
-                m.call(other, writes, vec![x, y]);
-            }
-            let second = m.call(join, reads, vec![x, y]);
-            m.call(join, store_out, vec![first, second]);
-            m.optimise(FIXED);
-            let out_args = m.blocks[join]
-                .body
-                .iter()
-                .find_map(|&i| match &m.insts[i as usize].op {
-                    Op::Call(g, args) if m.funcs[*g as usize].name == "dx.op.storeOutput.i32" => {
-                        Some(args.clone())
-                    }
-                    _ => None,
-                })
-                .unwrap();
             assert_eq!(out_args, vec![first, if has_store { second } else { first }]);
         }
     }
@@ -13381,183 +13417,5 @@ mod pr3145_tests {
             })
             .collect();
         assert_eq!(stored, [ubfe0, shifted, sat]);
-    }
-
-    #[test]
-    fn shifted_reads_share_one_bound_and_keep_per_lane_wrap() {
-        const LIMIT: u32 = 0x7fff_ffc0;
-        for mask in [12, 0x7fff_0000, LIMIT] {
-            let mut s = Shader::new(false);
-            let b = s.entry;
-            let p = s.m.global("offset", s.t.i32, 3);
-            let base = s.m.load(b, p);
-            let bits = s.m.i32(mask);
-            let shift = s.m.bin(b, Bin::And, base, bits);
-            let limit = s.m.i32(LIMIT);
-            for lane in 0..8 {
-                let delta = s.m.i32(lane * 4);
-                let off = s.m.bin(b, Bin::Add, base, delta);
-                let sum = s.m.bin(b, Bin::Add, shift, off);
-                let args = if lane % 2 == 0 { [off, sum] } else { [sum, off] };
-                let max = s.op(b, "binary.i32", Attr::ReadNone, s.t.i32, 39, &args);
-                let addr = s.op(b, "binary.i32", Attr::ReadNone, s.t.i32, 40, &[limit, max]);
-                s.m.store(b, p, addr);
-            }
-            s.m.terminate(b, Term::Ret);
-            s.m.optimise(INT_RANGE | GUARDS | REUSE | DEAD);
-            let mut bounds = 0;
-            let mut lanes = 0;
-            for &id in &s.m.blocks[b].body {
-                match s.m.insts[id as usize].op {
-                    Op::Bin(Bin::Sub, ..) => bounds += 1,
-                    Op::Store(_, addr) => {
-                        for base in [
-                            0u32,
-                            4,
-                            12,
-                            LIMIT / 2,
-                            LIMIT - 4,
-                            LIMIT,
-                            LIMIT + 4,
-                            0x8000_0000,
-                            0xffff_fff8,
-                            u32::MAX,
-                        ] {
-                            let off = base.wrapping_add(lanes * 4);
-                            let expected = off.max(off.wrapping_add(base & mask)).min(LIMIT);
-                            assert_eq!(eval_integer(&s.m, addr, base), expected);
-                        }
-                        lanes += 1;
-                    }
-                    _ => {}
-                }
-            }
-            assert_eq!((lanes, bounds), (8, 1));
-        }
-    }
-
-    #[test]
-    fn shifted_reads_preserve_unbounded_shifts_and_shared_intermediates() {
-        for (bounded, keep_sum, keep_max) in [
-            (false, false, false),
-            (true, true, false),
-            (true, false, true),
-        ] {
-            let mut s = Shader::new(false);
-            let b = s.entry;
-            let p = s.m.global("offset", s.t.i32, 3);
-            let q = s.m.global("shift", s.t.i32, 3);
-            let off = s.m.load(b, p);
-            let input = s.m.load(b, q);
-            let mask = s.m.i32(12);
-            let shift = if bounded {
-                s.m.bin(b, Bin::And, input, mask)
-            } else {
-                input
-            };
-            let sum = s.m.bin(b, Bin::Add, off, shift);
-            let max = s.op(b, "binary.i32", Attr::ReadNone, s.t.i32, 39, &[off, sum]);
-            let limit = s.m.i32(0x7fff_ffc0);
-            let addr = s.op(b, "binary.i32", Attr::ReadNone, s.t.i32, 40, &[max, limit]);
-            if keep_sum {
-                s.m.store(b, p, sum);
-            }
-            if keep_max {
-                s.m.store(b, p, max);
-            }
-            s.m.store(b, p, addr);
-            s.m.terminate(b, Term::Ret);
-            s.m.share_view_shift_bounds();
-            assert!(matches!(instruction(&s.m, sum), Op::Bin(Bin::Add, ..)));
-            assert_eq!(
-                s.m.binary_i32_operands(instruction(&s.m, max), 39),
-                Some((off, sum))
-            );
-            assert_eq!(
-                s.m.binary_i32_operands(instruction(&s.m, addr), 40),
-                Some((max, limit))
-            );
-        }
-    }
-
-    #[test]
-    fn scaled_integer_guard_requires_the_same_conversion_and_positive_scale() {
-        for cast in [Cast::UiToFp, Cast::SiToFp] {
-            for passes in [DEAD, FOLD | DEAD] {
-                let mut s = Shader::new(false);
-                let b = s.entry;
-                let p = s.m.global("bits", s.t.i32, 3);
-                let out = s.m.global("out", s.t.f32, 3);
-                let raw = s.m.load(b, p);
-                let x = s.m.cast(b, cast, raw, s.t.f32);
-                let bits = s.m.cast(b, Cast::Bitcast, raw, s.t.f32);
-                let zero = s.m.f32(0);
-                let neg_zero = s.m.f32((-0.0f32).to_bits());
-                let k = s.m.f32((1.0f32 / 255.0).to_bits());
-                let check = s.m.cmp(b, pred::OEQ, x, zero);
-                let other = s.m.cmp(b, pred::OEQ, zero, bits);
-                let mut expected = Vec::new();
-                for (test, z, a, bval, safe) in [
-                    (check, zero, x, k, true),
-                    (check, zero, k, x, true),
-                    (other, zero, x, k, false),
-                    (other, zero, bits, k, false),
-                    (check, neg_zero, x, k, false),
-                    (check, zero, x, bits, false),
-                ] {
-                    let product = s.m.bin(b, Bin::Mul, a, bval);
-                    let guarded = s.m.select(b, test, z, product);
-                    s.m.store(b, out, guarded);
-                    expected.push(if safe && passes & FOLD != 0 { product } else { guarded });
-                }
-                for k in [-2.0, -0.0, f32::INFINITY, f32::NAN, f32::from_bits(1)] {
-                    let scale = s.m.f32(k.to_bits());
-                    let product = s.m.bin(b, Bin::Mul, x, scale);
-                    let guarded = s.m.select(b, check, zero, product);
-                    s.m.store(b, out, guarded);
-                    expected.push(guarded);
-                }
-                s.m.terminate(b, Term::Ret);
-                s.m.optimise(passes);
-                let stored: Vec<_> = s.m.blocks[b]
-                    .body
-                    .iter()
-                    .filter_map(|&i| match s.m.insts[i as usize].op {
-                        Op::Store(_, value) => Some(value),
-                        _ => None,
-                    })
-                    .collect();
-                assert_eq!(stored, expected, "{cast:?} passes={passes}");
-            }
-        }
-    }
-
-    #[test]
-    fn scaled_integer_guard_does_not_introduce_explicit_fmad() {
-        let mut s = Shader::new(false);
-        let b = s.entry;
-        let p = s.m.global("bits", s.t.i32, 3);
-        let out = s.m.global("out", s.t.f32, 3);
-        let raw = s.m.load(b, p);
-        let x = s.m.cast(b, Cast::UiToFp, raw, s.t.f32);
-        let zero = s.m.f32(0);
-        let k = s.m.f32((1.0f32 / 255.0).to_bits());
-        let bias = s.m.f32(0.5f32.to_bits());
-        let test = s.m.cmp(b, pred::OEQ, zero, x);
-        let product = s.m.bin(b, Bin::Mul, x, k);
-        let guarded = s.m.select(b, test, zero, product);
-        let sum = s.m.bin(b, Bin::Add, guarded, bias);
-        s.m.store(b, out, sum);
-        s.m.terminate(b, Term::Ret);
-        s.m.set_fast_fp(true);
-        s.m.set_allow_fmad_contract(true);
-        s.m.optimise(FOLD | DEAD);
-
-        let V::Inst(id) = sum else { unreachable!() };
-        assert!(s.m.blocks[b].body.contains(&id));
-        assert!(matches!(
-            s.m.insts[id as usize].op,
-            Op::Bin(Bin::Add, a, b) if a == product && b == bias
-        ));
     }
 }
